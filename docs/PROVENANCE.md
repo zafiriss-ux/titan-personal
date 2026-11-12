@@ -1,0 +1,67 @@
+# Source provenance — R1-01A
+
+## Upstream foundation
+
+| Field | Value |
+|---|---|
+| Repository | https://github.com/edxleon/runspector |
+| Commit | `4692dbd6235639d9971703f51f585fe2d0f22aad` |
+| Tree | `d3f2d0ae507a15b0a292328564952120e1439b1e` |
+| Licence | MIT, copied unchanged to `third_party/runspector/LICENSE` |
+| How acquired | `git fetch --depth 1` of the exact commit from GitHub; commit and tree ids checked against the TITAN foundation ADR |
+
+### Imported unchanged (commit `Import the runspector foundation subset…`)
+
+`src/`, `tests/`, `web-tests/`, `scripts/` (upstream scripts), `pyproject.toml`, `uv.lock`,
+`biome.jsonc`, `.python-version`. Each directory was compared byte-for-byte with the
+pinned checkout after copying.
+
+### Not imported
+
+| Path | Reason |
+|---|---|
+| `.github/` | Upstream workflows hold upstream secrets, GitHub-hosted runners and release jobs. TITAN CI is written fresh for the ephemeral self-hosted runner. |
+| `.claude/`, `.githooks/`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` | Upstream maintainer process; not TITAN governance. |
+| `docs/`, `README.md`, `server.json` | Promotional pages, media, fonts and registry metadata: excluded pending a rights decision (handoff ARCHITECTURE-CONTRACTS, import classification). |
+| `evals/` | Drives live AI-provider calls; out of R1 scope. |
+
+Book-transcribed VDOT tables: none present in the imported subset (searched `src`, `tests`, `scripts`).
+
+## Experimental hardening patch (commit `Apply the reviewed cumulative hardening patch…`)
+
+| Field | Value |
+|---|---|
+| File | `runspector-hardening-from-baseline.patch` (TITAN handoff, `support/patches/`) |
+| SHA-256 | `fa5c8380fbdb873cc832ad52521b4fdef62b28cf2c7c15a207e297ebacc8fac1` (matches R1 directive §6) |
+| Applied to | the pinned baseline, once (not on top of the P0 patch) |
+| Check | `git apply --check` PASS; all 51 files in `frozen-source.json` match their recorded SHA-256 after applying |
+
+The patch is a reviewed **candidate**, not a production-ready implementation.
+
+## TITAN adaptations (commit `Adapt the import to TITAN…`)
+
+| Change | Why |
+|---|---|
+| `requires-python = ">=3.15,<3.16"`, `.python-version` = `3.15` | R1 §10: CPython 3.15.x, standard GIL build |
+| `readme = "README.md"` | upstream `docs/pypi.md` is not imported |
+| `uv.lock` re-resolved on CPython 3.15.2 | only change from upstream: `pyyaml-ft` 8.0.0 dropped (its marker applies to free-threaded builds only); every other package version is identical to upstream |
+| `scripts/titan_offline.sh` | fail-closed offline runner: new network namespace with only loopback, cleared environment, throw-away state |
+| test-collection adjustments | see below |
+
+## Runtime
+
+CPython 3.15.2 built locally from the official python.org source.
+
+| Field | Value |
+|---|---|
+| Source | https://www.python.org/ftp/python/3.15.2/Python-3.15.2.tar.xz |
+| Size | 27,960,396 bytes |
+| SHA-256 | `8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de`, equal to the value published by the python.org downloads API for this file |
+| Sigstore | `Python-3.15.2.tar.xz.sigstore` verified with sigstore-python 4.5.1: identity `hugo@python.org`, issuer `https://github.com/login/oauth`. Run with `--offline`, using the trust root bundled in sigstore 4.5.1, because the Sigstore TUF host is not reachable from this environment |
+| Build | `./configure --prefix=<prefix> --with-ensurepip=install`, then `make -j4 && make install` |
+| Compiler / platform | GCC 13.3.0 (Ubuntu 24.04), glibc 2.39, x86_64 |
+| Result | `Python 3.15.2 (main, Nov 12 2026, 21:25:07) [GCC 13.3.0]`; `Py_GIL_DISABLED=0`, GIL enabled, JIT off |
+| Optional modules not built | `_decimal` C accelerator (pure-Python `decimal` fallback is used), `_tkinter`, `_zstd`: their system headers are absent |
+| Executable SHA-256 | `a3d2b02e…08ff3f` for this local build only. The source checksum verifies the source, not this executable |
+
+A python-build-standalone binary with a matching publisher digest was also downloaded during intake. It was **not** used and is not part of the evidence: it is not a python.org artifact.

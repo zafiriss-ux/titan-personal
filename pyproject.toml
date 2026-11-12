@@ -5,9 +5,9 @@ description = "AI running coach for Garmin: reads HRV, sleep and training load, 
 # PyPI renders this page without the repository around it, so it is its own,
 # shorter file with absolute links - and the one the MCP registry reads the
 # `mcp-name` line from (tests/test_packaging.py).
-readme = "docs/pypi.md"
+readme = "README.md"
 authors = [{ name = "Eddie Leon", email = "23697411+edxleon@users.noreply.github.com" }]
-requires-python = ">=3.12"
+requires-python = ">=3.15,<3.16"
 license = "MIT"
 keywords = ["running", "coach", "running-coach", "garmin", "garmin-connect", "vo2max", "hrv", "training",
             "ai", "mcp", "mcp-server", "claude", "claude-code", "local-first"]

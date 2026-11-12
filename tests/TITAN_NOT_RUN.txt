@@ -1,0 +1,24 @@
+# Upstream tests the TITAN R1 offline gate does not run, and why.
+# One entry per line: <pytest node id or file>  # <reason>
+# Every entry is reported as NOT RUN, never as PASS. Removing an entry needs the
+# reason to be gone (component imported, tool available), not a quieter gate.
+
+# Components not imported (docs/PROVENANCE.md, "Not imported")
+tests/test_eval_fixture.py  # needs evals/ fixtures and cases.yaml (live-AI eval suite, out of R1 scope)
+tests/test_landing_page.py  # needs docs/index.html (promotional page, rights decision pending)
+tests/test_eval_suites.py  # needs evals/ runners and .github/workflows/evals.yml (live-AI eval suite)
+tests/test_claude_setup.py  # needs upstream .claude/ maintainer setup
+tests/test_agent_instructions.py  # needs upstream AGENTS.md
+tests/test_packaging.py::test_the_pypi_readme_names_the_registry_entry  # needs docs/pypi.md
+tests/test_packaging.py::test_the_pypi_readme_links_absolutely  # needs docs/pypi.md
+tests/test_packaging.py::test_server_json_points_at_this_package_and_version  # needs upstream server.json (MCP registry entry)
+tests/test_packaging.py::test_the_registry_description_fits  # needs upstream server.json
+tests/test_invariants.py::test_the_readme_screenshots_cannot_drift_from_the_app  # needs docs/screenshots
+tests/test_invariants.py::test_the_readme_counts_the_cases_that_actually_exist  # needs evals/cases.yaml
+tests/test_invariants.py::test_the_architecture_doc_names_every_frontend_module  # needs docs/architecture.md
+tests/test_invariants.py::test_the_readme_counts_the_tests_that_actually_exist  # pins the upstream README test count
+tests/test_pii_gate.py::test_a_real_screenshot_from_this_repo_stays_clean  # needs docs/screenshots
+
+# Tools not on the R1 runner
+tests/test_conversation.py::test_the_question_field_stays_usable_when_the_answer_never_comes  # needs node
+tests/test_ui_smoke.py  # headless Chromium does not return inside the offline network namespace; tracked for R1-01B

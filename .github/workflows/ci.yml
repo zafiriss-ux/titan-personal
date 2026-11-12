@@ -1,0 +1,68 @@
+name: ci
+
+# R1: fake-only. Runs only on the repository-level ephemeral self-hosted runner
+# inside the CTO execution environment; never on a GitHub-hosted runner.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-tests:
+    runs-on: [self-hosted, linux, x64, titan-r1-ephemeral]
+    timeout-minutes: 30
+    env:
+      # Set by the runner host to the verified CPython 3.15.2 build (docs/PROVENANCE.md).
+      TITAN_PYTHON: ${{ vars.TITAN_PYTHON_PATH || '/opt/titan/cpython-3.15.2/bin/python3.15' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Interpreter is CPython 3.15.2 with the GIL
+        run: |
+          "$TITAN_PYTHON" -I -c '
+          import sys, sysconfig
+          assert sys.implementation.name == "cpython", sys.implementation.name
+          assert sys.version_info[:3] == (3, 15, 2), sys.version
+          assert not sysconfig.get_config_var("Py_GIL_DISABLED"), "free-threaded build"
+          assert sys._is_gil_enabled(), "GIL disabled"
+          print(sys.version)
+          '
+
+      - name: Install the locked dependencies
+        run: |
+          env -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv" \
+            uv sync --frozen --python "$TITAN_PYTHON"
+
+      - name: Tests, offline (no network but loopback, cleared environment)
+        run: |
+          TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
+            scripts/titan_test.sh "$RUNNER_TEMP/venv/bin/python" \
+            -q --junitxml="$RUNNER_TEMP/junit.xml"
+
+      - name: Test counts
+        if: always()
+        run: |
+          "$TITAN_PYTHON" -I -c '
+          import sys, xml.etree.ElementTree as E
+          r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == "testsuite" else r[0]
+          counts = {k: int(s.get(k)) for k in ("tests", "failures", "errors", "skipped")}
+          print(counts)
+          sys.exit(1 if counts["failures"] or counts["errors"] or not counts["tests"] else 0)
+          ' "$RUNNER_TEMP/junit.xml"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: junit
+          path: ${{ runner.temp }}/junit.xml
+          retention-days: 30
