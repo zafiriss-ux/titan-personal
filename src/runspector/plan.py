@@ -1,0 +1,1839 @@
+"""Proposals: a session the athlete has SEEN and can say yes to.
+
+`propose` builds a session (pure, `planning.py`), writes it to
+`~/.runspector/proposals/<id>.json` and returns the preview. Nothing reaches
+Garmin. `apply` is the one function in this codebase that changes the
+athlete's Garmin account - upload, schedule, push to the watch - and it runs
+only after a human said yes: in the app that is a click on the proposal card,
+in a Claude Code session it is the athlete's answer in the conversation. The
+coach's unattended card runs cannot call it at all (`web/agent.py` passes
+`--disallowedTools` for it, and the child server refuses through
+`RUNSPECTOR_UNATTENDED` - configuration twice, not a promise in a prompt).
+
+A proposal is a PACKAGE: `items` holds one session ("intervals for my 10 km")
+or a whole week (`propose_week`), applied after ONE yes. `replaces` names
+calendar entries the apply removes first - the readiness swap, an easy run in
+place of the hard session the calendar had.
+
+Three rules, each of them learned from something that went wrong:
+
+* Read back what was written and compare it with what was meant. An upload
+  that "succeeded" once carried a heart-rate target on the recovery jog; the
+  only way to know is to ask Garmin what it stored.
+* The app deletes nothing it did not create. `runcoach_workouts` is the
+  record of what it created. Replacing a calendar entry UNSCHEDULES it - the
+  workout stays in the athlete's library.
+* **What the summary claims is read from what happened, never from the text
+  of a warning.** Every step writes a flag on its item; `describe_result`
+  reads the flags. The version that matched substrings told an athlete his
+  hard session had been taken off the calendar in the same breath as the
+  warning saying it had not.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+from . import garmin, habits, logic, paths, planning
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+#: A proposal nobody applied for this long is stale: the readiness it was
+#: built on is gone, and so is the week it was meant for.
+TTL_DAYS = 7
+#: The same window the sync mirrors; a scheduled day outside it would be
+#: invisible on the Today tab until the window moves.
+CALENDAR_WINDOW = (7, 14)
+#: Warnings kept on a proposal. A resume APPENDS to the ones already there -
+#: a mismatch found on Monday must not disappear because Tuesday's retry went
+#: through - so the list needs an end.
+MAX_WARNINGS = 40
+
+#: Exception names that prove Garmin created nothing: it refused the request,
+#: or the connection never carried one. Anything else - above all a read
+#: timeout, where the request landed and the answer did not - leaves the claim
+#: in place, because a retry is what would put the session on the watch twice.
+#: Matched on the exception's NAME, not its class: the vendor library defines
+#: its own hierarchy (`GarminConnectConnectionError` and friends inherit from
+#: plain `Exception`, not from the builtin `ConnectionError`), and `requests`
+#: has a third. A name is the one thing all three agree on.
+#: `InvalidFileFormat` is in here because a rejected workout is a decision the
+#: server made about the request, not a lost answer - nothing was created.
+_CREATED_NOTHING_HINTS = ("ConnectionRefused", "ConnectionError", "NameResolution",
+                          "ConnectTimeout", "TooManyRequests", "Authentication",
+                          "Unauthorized", "Forbidden", "SSLError", "InvalidFileFormat",
+                          "gaierror", "NewConnectionError")
+#: Names that settle it at whatever level of the chain they appear: the request
+#: never went out, or the server refused it.
+_NOTHING_SENT = ("ConnectionRefused", "NameResolution", "gaierror", "ConnectTimeout",
+                 "NewConnectionError", "SSLError", "TooManyRequests", "Authentication",
+                 "Unauthorized", "Forbidden", "InvalidFileFormat")
+#: urllib3 / http.client names for a line that broke after the request went out.
+_LOST_AFTER_SENDING = {"ProtocolError", "RemoteDisconnected", "IncompleteRead",
+                       "ChunkedEncodingError"}
+
+
+#: The shape of a proposal id, in ONE place. It guards three entrances - the
+#: MCP tool's parameter, the field a card run may write, and the HTTP route the
+#: click uses - and a shape that only mostly agrees across three copies is a
+#: path-traversal check with a hole in it.
+PROPOSAL_ID_PATTERN = r"^p-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$"
+#: Always `fullmatch`: `match` with `$` lets a trailing newline through.
+PROPOSAL_ID_RE = re.compile(PROPOSAL_ID_PATTERN)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+#: An HTTP status in the vendor's message ("API Error 502 - ...").
+_STATUS_RE = re.compile(r"(?:API Error|HTTP)\s*\(?(\d{3})")
+#: 4xx answers that do NOT prove a refusal: a 404 mid-write, a request timeout
+#: and a conflict (which can mean "it exists already") say nothing either way.
+_AMBIGUOUS_4XX = {404, 408, 409}
+
+
+def _http_status(exc: BaseException) -> int | None:
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(code, int):
+        return code
+    m = _STATUS_RE.search(str(exc))
+    return int(m.group(1)) if m else None
+
+
+def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
+    """`True` only when the failure PROVES Garmin created nothing.
+
+    Read TOP-DOWN through the cause chain, and the first decisive level wins.
+    garminconnect wraps `requests`, which wraps urllib3, which wraps the socket
+    error, and only some levels say anything: a status, or a class whose name
+    settles where the request got to. A level that says nothing (the vendor's
+    "Connection error: ...", `MaxRetryError`) hands the question down.
+
+    A status decides first: garminconnect raises `GarminConnectConnectionError`
+    for every HTTP status of 400 and above except 404, so a 502 that followed a
+    successful create carried the same class name as a refused connection - and
+    read by name it released the claim and invited the second write. A 4xx is
+    the server refusing the request; a 5xx says nothing about what came before.
+
+    A connection that was never made (refused, unresolved, connect timeout, TLS)
+    proves nothing was sent. A line that broke afterwards - reset, aborted,
+    `RemoteDisconnected`, a read timeout - may follow a request Garmin read and
+    filed, so it proves nothing."""
+    status = _http_status(exc)
+    if status is not None:
+        return 400 <= status < 500 and status not in _AMBIGUOUS_4XX
+    name = type(exc).__name__
+    if isinstance(exc, ConnectionRefusedError) or any(h in name for h in _NOTHING_SENT):
+        return True
+    if ("ReadTimeout" in name or name in _LOST_AFTER_SENDING
+            or isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))):
+        return False
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None and cause is not exc and _depth < 8:
+        return _created_nothing(cause, _depth + 1)
+    # The bottom of the chain, and nothing decisive on the way down.
+    if name == "Timeout" or isinstance(exc, TimeoutError):
+        return False
+    # The bare base class ("could not connect") keeps its verdict; its
+    # subclasses were told apart above.
+    if type(exc) is ConnectionError:
+        return True
+    if isinstance(exc, ConnectionError):
+        return False
+    return any(h in name for h in _CREATED_NOTHING_HINTS)
+
+
+def _path(proposal_id: str) -> Path:
+    if not isinstance(proposal_id, str) or not PROPOSAL_ID_RE.fullmatch(proposal_id):
+        raise ValueError(f"not a proposal id: {proposal_id!r}")
+    return paths.contained(paths.proposals_dir(), f"{proposal_id}.json")
+
+
+def new_id() -> str:
+    return f"p-{_now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+
+
+def read(proposal_id: str, store: Store | None = None) -> dict | None:
+    """The proposal as it stands. WITH a store, reconciled against the claim
+    table first - and every surface that reports on proposals passes one.
+
+    Without it, a process that died between recording an upload and saving the
+    file leaves a proposal that still reads "open": the card offers to write a
+    session that is already on Garmin, and `runspector doctor` answers "0 applied
+    only in part" about exactly the state it exists to find."""
+    if not PROPOSAL_ID_RE.fullmatch(proposal_id):
+        return None
+    d = paths.read_json(_path(proposal_id))
+    # A file that parses but is not a proposal is not a proposal. `_finish`
+    # used to be able to write a stub, and one of those reaching the page made
+    # every `/api/state` a 500 - the whole dashboard, not just that card.
+    if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+        return None
+    # Empty only as the athlete's change that takes a session off.
+    if not d["items"] and not (d.get("change") is True and isinstance(d.get("replaces"), list)
+                               and d["replaces"]):
+        return None
+    return _reconcile(store, d) if store is not None else d
+
+
+def open_proposals(store: Store | None = None) -> list[dict]:
+    """Newest first, unapplied, not expired - reconciled when a store is given,
+    so one that was applied but never saved does not count as waiting."""
+    cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
+    out = []
+    for f in sorted(paths.proposals_dir().glob("p-*.json"), reverse=True):
+        d = read(f.stem, store)
+        if d and d.get("status") == "open" and d.get("created", "") >= cutoff:
+            out.append(d)
+    return out
+
+
+def changes_on_calendar(store: Store, *, filed_by: str = "athlete", limit: int = 3) -> list[dict]:
+    """The athlete's changes to the week that are on the calendar now -
+    something placed, or something taken off and not put back - newest first.
+    The week strip shows them with their undo, so a change outlives the panel
+    it was made in (review: closed or reloaded, its undo was gone)."""
+    cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
+    out = []
+    for f in sorted(paths.proposals_dir().glob("p-*.json"), reverse=True):
+        d = read(f.stem, store)
+        if not d or d.get("change") is not True or d.get("filed_by", "athlete") != filed_by \
+                or str(d.get("created") or "") < cutoff:
+            continue
+        ahead = paths.today().isoformat()
+        if not any(str(x.get("day") or "") >= ahead for x in d["items"] + list(d.get("replaces") or [])):
+            continue                     # all in the past: nothing to undo there (round 2)
+        # Moved on by a later change, or its new day has had its day: its undo
+        # would put the old day back beside the session (iter).
+        if any(it.get("taken_off_by") or (it.get("schedule_id") and str(it.get("day")) < ahead)
+               for it in d["items"]):
+            continue
+        if any(it.get("schedule_id") for it in d["items"]) or any(
+                (r.get("removed") and not r.get("restored")) or r.get("unclear")
+                for r in d.get("replaces") or []):
+            out.append(d)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def cleanup() -> int:
+    """Forget proposals older than the TTL - applied ones too: what they put on
+    Garmin is recorded in `runcoach_workouts` and `proposal_items`, which are
+    not swept. Only the preview and the card's button go."""
+    cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
+    n = 0
+    for f in paths.proposals_dir().glob("p-*.json"):
+        d = paths.read_json(f)
+        if isinstance(d, dict) and d.get("created", "") < cutoff:
+            f.unlink(missing_ok=True)
+            n += 1
+    return n
+
+
+#: Fixed, not `strftime("%a")`: the preview must not change with the locale.
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _item(day: date, spec: planning.SessionSpec) -> dict:
+    return {"day": day.isoformat(), "spec": planning.to_json(spec),
+            "preview": planning.describe(spec),
+            # Filled by `apply`, one per step of the write. `None` means "not
+            # attempted"; these are what `describe_result` reports.
+            "workout_id": None, "schedule_id": None, "pushed": None, "verified": None}
+
+
+def _file(items: list[dict], *, replaces: list[dict], assumptions: list[str], zones: dict,
+          calendar: list[str] | None = None, notes: list[str] | None = None) -> dict:
+    """Write a proposal - one session or a week's package - and return it.
+    `items` is the truth; `day`/`days`/`preview` at the top summarise it for
+    the card. `notes` makes it the athlete's change to the week
+    (`propose_change`): every session dated, the coach's word on it kept with
+    it - and it may hold nothing to upload, only a session to take off."""
+    # A package names each session's day: the athlete is asked for ONE yes to
+    # the whole week, and "4 sessions, 2026-09-22 onwards" is not a week anyone
+    # can agree to. A single session carries its day in "planned for ...".
+    def dated(day: str) -> str:
+        return f"{WEEKDAYS[date.fromisoformat(day).weekday()]} {day}"
+
+    if len(items) > 1 or (items and notes is not None):
+        preview = "\n\n".join(f"{dated(it['day'])}: {it['preview']}" for it in items)
+    else:
+        preview = items[0]["preview"] if items else ""
+    if replaces and items:
+        preview += "\n\nreplaces on the calendar: " + "; ".join(
+            f"{r['day']} \"{r['title'] or '?'}\" (schedule {r['schedule_id']})" for r in replaces)
+    elif replaces:
+        preview = "Takes off the calendar: " + "; ".join(
+            f"{dated(r['day'])} \"{r['title'] or '?'}\" (schedule {r['schedule_id']})"
+            for r in replaces)
+    if calendar:
+        preview += "\n" + "\n".join(f"  calendar: {c}" for c in calendar)
+    if assumptions:
+        preview += "\n" + "\n".join(f"  assumption: {a}" for a in assumptions)
+    if notes:
+        preview += "\n" + "\n".join(f"  coach: {n}" for n in notes)
+    proposal = {
+        "id": new_id(),
+        "created": _now().isoformat(timespec="seconds"),
+        "day": items[0]["day"] if items else replaces[0]["day"], "days": len(items),
+        "items": items, "replaces": replaces,
+        "preview": preview,
+        "zones_as_of": zones.get("as_of_day"),
+        "status": "open", "applied_at": None, "warnings": [],
+    }
+    if notes is not None:
+        proposal["change"], proposal["notes"] = True, list(notes)
+    cleanup()
+    paths.write_json_atomic(_path(proposal["id"]), proposal)
+    return proposal
+
+
+#: The claim index the CALENDAR step of a proposal takes, kept clear of the
+#: session indices (0, 1, 2 …) so both can live in one table.
+REPLACES_CLAIM_INDEX = -1
+#: ...and the index space for "the SCHEDULING of session i", used when a resume
+#: finishes a session that was uploaded but never got a day.
+SCHEDULE_CLAIM_BASE = -1000
+#: ...and for putting back, on undo, what the proposal's swap took off.
+RESTORE_CLAIM_INDEX = -2
+
+#: Per-item facts `apply` learns and `describe_result` reports. Merged onto the
+#: file at the end, so a concurrent apply cannot erase them.
+_ITEM_FACTS = ("workout_id", "schedule_id", "pushed", "verified", "upload_unknown",
+               "schedule_unknown")
+
+
+def _reconcile(store: Store, p: dict) -> dict:
+    """Fill the proposal from the claim table, which is what actually reached
+    Garmin. A proposal with an uploaded session is `applied`, whatever the file
+    says - two applies writing the same file can otherwise lose each other's
+    ids and leave a card offering to write a session that is already there."""
+    claimed = store.proposal_items(p["id"])
+    scheduled = {w["workout_id"]: w["schedule_id"] for w in store.own_workouts()}
+    for idx, it in enumerate(p["items"]):
+        if claimed.get(idx) and not it.get("workout_id"):
+            it["workout_id"] = claimed[idx]
+        # In BOTH directions for a workout the database knows: after an undo
+        # the day is gone, and a merge that only ever fills in a missing value
+        # would hand the stale one back from the file.
+        if it.get("workout_id") in scheduled:
+            it["schedule_id"] = scheduled[it["workout_id"]]
+    if not p["items"]:
+        # A change that only takes sessions off has nothing to upload: it is
+        # applied while an entry it took off is off, and open again once undo
+        # put them back - so it can be made again (review).
+        if p.get("replaces"):
+            # Only a put-back that HAPPENED reopens it: one that is unclear or
+            # on a past day leaves it applied, never offered as if nothing
+            # had been done (iter).
+            p["status"] = "applied" if any(r.get("removed") and r.get("restored") is not True
+                                           for r in p["replaces"]) else "open"
+    elif any(it.get("workout_id") for it in p["items"]):
+        # "applied" = this proposal has touched Garmin, which is what decides
+        # whether a second apply may upload. Whether every session also got a
+        # day is `pending_of`, and the card reads both.
+        p["status"] = "applied"
+    return p
+
+
+def _finish(store: Store, proposal_id: str, local: dict, warnings: list[str]) -> dict:
+    """Save the outcome on top of whatever the file holds NOW.
+
+    Not the copy this call started with: a second apply running at the same
+    time may have written its own ids in between, and blindly saving a stale
+    copy over them was how the loser of that race erased the winner's work. So
+    the file is re-read, the facts THIS call learned are merged in, and the
+    warnings are appended to the ones already recorded - a mismatch found on
+    Monday must survive Tuesday's retry.
+
+    The merge is itself read-modify-write, so two applies running at the same
+    instant can still lose one WARNING to each other. They cannot lose a
+    workout id: that comes from the claim table, which is where the truth about
+    Garmin lives. A note is worth a file, an id is not."""
+    fresh = read(proposal_id)
+    if fresh is None:            # cleaned up or deleted mid-apply: do not recreate it
+        return {**local, "warnings": warnings}
+    _reconcile(store, fresh)
+    for idx, it in enumerate(fresh["items"]):
+        if idx < len(local.get("items", [])):
+            for key in _ITEM_FACTS:
+                if it.get(key) is None and local["items"][idx].get(key) is not None:
+                    it[key] = local["items"][idx][key]
+    for i, r in enumerate(fresh.get("replaces", [])):
+        if i >= len(local.get("replaces", [])):
+            continue
+        mine = local["replaces"][i]
+        # A step that CHANGED the entry (removed, or put back) carries a higher
+        # `rev` and wins whole: filling only empty keys could never turn a
+        # "removed" back into "not removed" once an undo had put it back.
+        if int(mine.get("rev") or 0) > int(r.get("rev") or 0):
+            fresh["replaces"][i] = dict(mine)
+        elif r.get("removed") is None:
+            r["removed"] = mine.get("removed")
+    seen, merged = set(), []
+    for w in list(fresh.get("warnings") or []) + list(warnings):
+        if w not in seen:
+            seen.add(w)
+            merged.append(w)
+    fresh["warnings"] = merged[-MAX_WARNINGS:]
+    # Again, now that what this call took off or put back is merged in: the
+    # status of a removal-only change follows its entries (round 2).
+    _reconcile(store, fresh)
+    if fresh.get("status") == "applied" and not fresh.get("applied_at"):
+        fresh["applied_at"] = _now().isoformat(timespec="seconds")
+    paths.write_json_atomic(_path(proposal_id), fresh)
+    return fresh
+
+
+def _scheduled_workout_id(store: Store, schedule_id: int, *, today: date) -> int | None:
+    """What the mirror currently has behind a calendar id, `None` if it is gone.
+
+    A proposal may sit for days before anyone says yes, and `replaces` was
+    checked when it was written. Garmin hands out calendar ids again, so
+    unscheduling one on trust is how the app would delete an entry the athlete
+    made in the meantime."""
+    lo = today - timedelta(days=CALENDAR_WINDOW[0])
+    for e in store.get_scheduled_workouts(lo, today + timedelta(days=CALENDAR_WINDOW[1])):
+        if int(e["schedule_id"]) == int(schedule_id):
+            return e.get("workout_id")
+    return None
+
+
+def _calendar_entries(store: Store, schedule_ids: list[int], *, today: date) -> list[dict]:
+    """The calendar entries a proposal may replace: only ids the MIRROR knows,
+    so the coach cannot unschedule something it merely claims is there."""
+    if not schedule_ids:
+        return []
+    window = {int(e["schedule_id"]): e for e in
+              store.get_scheduled_workouts(today - timedelta(days=CALENDAR_WINDOW[0]),
+                                           today + timedelta(days=CALENDAR_WINDOW[1]))}
+    out = []
+    for sid in schedule_ids:
+        if int(sid) not in window:
+            raise ValueError(f"schedule {sid} is not on the calendar the app knows - sync first, "
+                             f"then use the id get_training_readiness prints")
+        e = window[int(sid)]
+        out.append({"schedule_id": int(sid), "workout_id": e.get("workout_id"),
+                    "title": e.get("title"), "day": e.get("day"), "removed": None})
+    return out
+
+
+def spacing_notes(store: Store, day: date, kind: str, *, today: date) -> list[str]:
+    """What the calendar and the training record say against putting THIS kind
+    on THIS day. Advisory, never a refusal - the athlete decides.
+
+    `build_week` enforces 48 hours between hard sessions and keeps the day
+    before the long run clear, in code. The single moved session went through
+    `propose_workout`, where the same two rules existed only as a sentence in
+    the coach's prompt asking it to do the arithmetic itself - one of two paths
+    carrying the same promise, and the one a red morning actually uses. These
+    notes ride along with the proposal, so the preview says it whatever the
+    model worked out."""
+    if kind not in planning.HARD_KINDS:
+        return []
+    notes: list[str] = []
+    # The app's OWN decision for the day, not the model's reading of it. The
+    # template tells the coach to file the lighter session on a red day; that
+    # is a sentence in a prompt, and the guarantee it carries is weaker than
+    # the one two lines below - which is the same promise, annotated in code.
+    # So this one is annotated too: the preview says what the day decided,
+    # whatever the coach concluded.
+    if day == today:
+        from . import tools
+
+        decision = tools._decide(store, today)
+        if decision.get("decision") in ("easy", "rest"):
+            notes.append(f"the app's decision for today is {decision['decision'].upper()} - "
+                         f"\"{decision.get('sentence', '')}\"")
+    last_hard = store.last_hard_day(today)
+    if last_hard is not None and (day - last_hard).days < logic.HARD_SPACING_DAYS:
+        notes.append(f"only {(day - last_hard).days} day(s) after your last hard session "
+                     f"({last_hard}) - hard stimuli sit {logic.HARD_SPACING_DAYS * 24} hours apart")
+    own = {w["workout_id"]: w["kind"] for w in store.own_workouts() if w["workout_id"]}
+    for e in store.get_scheduled_workouts(day + timedelta(days=1), day + timedelta(days=1)):
+        recorded = own.get(e.get("workout_id"))
+        if recorded == "long":
+            notes.append(f"the day before your long run on {e['day']} - that is the week's "
+                         f"other hard session")
+        elif recorded is None and "long" in str(e.get("title") or "").lower():
+            notes.append(f"the day before \"{e['title']}\" on {e['day']}, which looks like a "
+                         f"long run - judged from its name, so check it")
+    return notes
+
+
+def _check_day(day: date, *, today: date) -> None:
+    """A session is only worth writing where the athlete will see it: not in the
+    past, and inside the window the app mirrors - beyond it the entry exists on
+    Garmin but never appears on the Today tab."""
+    if day < today:
+        raise ValueError(f"{day} is in the past - a workout cannot be scheduled backwards")
+    latest = today + timedelta(days=CALENDAR_WINDOW[1])
+    if day > latest:
+        raise ValueError(f"{day} is beyond {latest}, the last day this app mirrors from the "
+                         f"Garmin calendar - plan it closer to the day")
+
+
+def propose(store: Store, kind: str, *, distance_km: float | None = None,
+            duration_min: int | None = None, day: date | None = None,
+            name: str | None = None, replaces: list[int] | None = None,
+            today: date | None = None) -> dict:
+    """Build and file a proposal. Raises `ValueError` with a sentence the
+    caller can show ("10 km is too short for …"). `replaces` names calendar
+    entries (schedule ids) that `apply` unschedules first."""
+    from . import snapshot
+
+    anchor = today or paths.today()
+    _check_day(day or anchor, today=anchor)
+    zones = snapshot.assemble(store, today=anchor).get("zones") or {}
+    spec = planning.with_fallback(planning.build_session(
+        kind, distance_km=distance_km, duration_min=duration_min, zones=zones, name=name,
+        today=anchor))
+    target = day or anchor
+    # The athlete's word holds sessions back in code, not only in the coach's
+    # prompt: the day rule would call these off anyway (`logic.check_in_blocks`,
+    # the gate the week planner asks too).
+    said = snapshot.check_in_state(store, anchor)
+    blocked = logic.check_in_blocks(said, anchor, target, hard=kind in planning.HARD_KINDS)
+    if blocked:
+        raise ValueError(f"{blocked}: {logic.check_in_words(said, anchor)}"
+                         + (" - nothing is filed while it holds"
+                            if blocked == logic.NO_RUN_TODAY else ""))
+    return _file([_item(target, spec)],
+                 replaces=_calendar_entries(store, list(replaces or []), today=anchor),
+                 assumptions=spacing_notes(store, target, kind, today=anchor), zones=zones)
+
+
+def propose_week(store: Store, *, start: date | None = None, days_per_week: int | None = None,
+                 long_run_day: str | None = None, today: date | None = None) -> dict:
+    """A week as ONE proposal: up to six sessions under one id, applied after
+    one yes. Profile values fill what the caller leaves out, the athlete's
+    history what the profile leaves out (`habits`), and only then a default;
+    the last two are listed as assumptions with their evidence."""
+    from . import snapshot
+
+    anchor = today or paths.today()
+    if start is None:
+        start = anchor + timedelta(days=(7 - anchor.weekday()) % 7)   # next Monday, or today
+    _check_day(start, today=anchor)
+    _check_day(start + timedelta(days=6), today=anchor)
+    profile = snapshot.load_profile()
+    known = athlete_habits(store, anchor)
+    days_per_week, long_run_day, assumptions = habits.resolve(
+        days_per_week=days_per_week, long_run_day=long_run_day, profile=profile, habits=known)
+    week = habits.week(profile, known)
+    if week.preferred_line:
+        assumptions.append(week.preferred_line)
+    snap = snapshot.assemble(store, today=anchor)
+    zones = snap.get("zones") or {}
+    budget, basis, mode = _week_plan(store, anchor, start)
+    assumptions += basis
+    if week.avoid_line and mode != "return":
+        assumptions.append(week.avoid_line)
+    cap, cap_line = _session_cap(store, anchor)
+    # A measurement week puts the steady block in the threshold slot; a
+    # three-day week has only one slot, and that week it is the measurement -
+    # the next one is VO2max again. The rule is `logic.measurement_due`, read
+    # from the snapshot so the Today tab, the readiness tool and this proposal
+    # cannot disagree about whether it is due.
+    measurement = (snap.get("vo2max") or {}).get("measurement") or {}
+    quality: tuple[str, ...] = planning.DEFAULT_QUALITY
+    measuring = False
+    if mode == "return":
+        quality = ()
+    elif measurement.get("due"):
+        # Three days have one quality slot: the measurement takes it only once
+        # the Z5 stimulus is set - the same order the day's stimulus follows.
+        if int(days_per_week) <= 3:
+            if (snap.get("next_stimulus") or {}).get("kind") == "steady":
+                measuring, quality = True, ("steady",)
+        else:
+            measuring, quality = True, ("vo2max", "steady")
+    # Alternate the rep structure week by week (5x4, then 4x4): no state, the
+    # week count decides, and the same session every week is how a planner
+    # gets switched off.
+    # When the week holds ONE quality session - three days or fewer, or a gym
+    # day leaving room for only one - it is the one the history says is due:
+    # VO2max until the Z5 stimulus is set, then threshold, or in a measurement
+    # week the steady block. Without this a gym runner got VO2max every week,
+    # and a measurement week cut to one slot dropped its steady block in silence.
+    stim = (snap.get("next_stimulus") or {}).get("kind")
+    if measurement.get("due"):
+        quality_one = "steady" if stim == "steady" else "vo2max"
+    else:
+        quality_one = stim if stim in ("vo2max", "threshold") else "vo2max"
+    variant = planning.week_variant(start - timedelta(days=start.weekday()))
+    sessions, notes = planning.build_week(start, days_per_week=int(days_per_week),
+                                          long_run_day=str(long_run_day), zones=zones,
+                                          total_minutes=budget, quality=quality,
+                                          variant=variant, long_run=mode != "return",
+                                          today=anchor, max_session_min=cap,
+                                          quality_one=quality_one if quality else None,
+                                          preferred=week.preferred, avoid_hard=week.avoid_hard,
+                                          off_days=week.off_days,
+                                          day_caps=known.short_days if mode != "return" else None)
+    if any(n.startswith("kept to your short days") for n in notes) and known.evidence.get("short"):
+        notes.append(known.evidence["short"])
+    # What the athlete's word allows, asked of the same gate a single proposal
+    # asks (`logic.check_in_blocks`): no run today while ill or in pain, no
+    # hard session before the earliest day it may come back. A week planned now
+    # gives the watch nothing the day's decision would call off. (One applied
+    # from an older proposal is the day rule's to swap.)
+    said = snapshot.check_in_state(store, anchor)
+
+    def blocked(day, spec):
+        return logic.check_in_blocks(said, anchor, day, hard=spec.kind in planning.HARD_KINDS)
+
+    gone = [f"{d:%a} {s.name}" for d, s in sessions if blocked(d, s) == logic.NO_RUN_TODAY]
+    if gone:
+        sessions = [(d, s) for d, s in sessions if blocked(d, s) != logic.NO_RUN_TODAY]
+        notes.append(f"no run today: {logic.check_in_words(said, anchor)} - {'; '.join(gone)} "
+                     f"not planned")
+    sessions, eased = planning.easy_where(sessions, lambda d, s: blocked(d, s) is not None,
+                                          zones=zones, budget=budget)
+    if eased:
+        notes.append(f"easy until {logic.check_in_hard_from(said, anchor):%a %d %b}: "
+                     f"{logic.check_in_words(said, anchor)} - {'; '.join(eased)}")
+    # The day's own decision holds today the same way. Live use: the light was
+    # REST (HRV status LOW), the card on today said rest, and a week planned
+    # from today put an easy run on it - its card could only say "leave today's
+    # run undone", with the run already on the watch. No run on a REST day,
+    # nothing hard on an EASY one; the days after are tomorrow's call.
+    call = (snap.get("decision_today") or {}).get("decision")
+    if call == "rest":
+        gone = [f"{d:%a} {s.name}" for d, s in sessions if d == anchor]
+        if gone:
+            sessions = [(d, s) for d, s in sessions if d != anchor]
+            notes.append(f"no run today: the day's decision is REST - {'; '.join(gone)} not planned")
+    elif call == "easy":
+        sessions, eased = planning.easy_where(sessions, lambda d, s: d == anchor,
+                                              zones=zones, budget=budget)
+        if eased:
+            notes.append(f"easy today: the day's decision is EASY - {'; '.join(eased)}")
+    if cap_line and any(n.startswith("sessions capped") for n in notes):
+        notes = [cap_line if n.startswith("sessions capped") else n for n in notes]
+    # Fitted to the calendar, never stacked on it: the athlete's plan wins.
+    busy = store.get_scheduled_workouts(start, start + timedelta(days=6))
+    own = {w["workout_id"]: w["kind"] for w in store.own_workouts() if w["workout_id"]}
+    sessions, fitted = planning.fit_week_to_calendar(sessions, busy, own_kinds=own, zones=zones)
+    # Said only if a steady block survived the calendar: a measurement week
+    # whose steady block became an easy run is not one.
+    if measuring and any(s.kind == "steady" for _, s in sessions):
+        if int(days_per_week) <= 3:
+            what = "it takes the week's one quality slot"
+        elif any(s.kind == "vo2max" for _, s in sessions):
+            what = "the steady block takes the threshold slot, the VO2max session stays"
+        else:
+            what = "the steady block takes the threshold slot"
+        assumptions.append(f"measurement week: {measurement['reason']}; {what}")
+    if not sessions:
+        raise ValueError("the calendar already holds this week ("
+                         + "; ".join(f"{e['day']} \"{e['title'] or '?'}\"" for e in busy[:7])
+                         + ") - nothing to add without doubling a day or breaking the spacing")
+    return _file([_item(d, s) for d, s in sessions], replaces=[],
+                 assumptions=assumptions + notes, zones=zones, calendar=fitted)
+
+
+def athlete_habits(store: Store, today: date) -> habits.Habits:
+    """The athlete's habits as of `today`. In a pause, and in the four weeks
+    after one, they are read from the weeks BEFORE it: the return weeks are
+    the planner's easy weeks, not the athlete's rhythm, and a pause has none."""
+    from . import snapshot
+
+    cb = snapshot.comeback_state(store, today)
+    until = None
+    if cb and (cb["phase"] == "pause" or (cb.get("first_back") is not None and (
+            today - cb["first_back"]).days < planning.DOWN_WEEK_EVERY * 7)):
+        until = cb["last_before"]
+    acts = store.activity_days(today - timedelta(weeks=habits.LOOKBACK_WEEKS + 1), today)
+    return habits.derive(acts, today=today, until=until)
+
+
+#: How far back the budget looks: eight rolling weeks. The base is the median
+#: of the running weeks among the last four; the four before are only the
+#: base of a return week, when the last ones are empty.
+BUDGET_LOOKBACK_WEEKS = 8
+BUDGET_MEDIAN_WEEKS = 4
+#: How many weeks back a held or stepped week is checked against the plan
+#: before it (each recomputed with its own floor and cap).
+LOOKBACK_WEEKS = 4
+#: Back from a pause, the athlete is rebuilding until the last seven days are
+#: back to this share of the level before it - for at most this many weeks.
+REBUILT_SHARE = 0.8
+REBUILD_MAX_WEEKS = 12
+#: A step never goes more than this over the bigger of the last two weeks: a
+#: median of four can be dominated by big weeks the athlete no longer runs.
+RECENT_CAP = 1.10
+
+
+def _median(xs: list[int]) -> int:
+    s = sorted(xs)
+    return s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) // 2
+
+
+def _rolling_weeks(store: Store, today: date, n: int) -> list[int]:
+    """Running minutes in `n` rolling 7-day windows ending on `today`
+    (inclusive), oldest first. Rolling, not Monday-aligned: planned on a
+    Sunday, the week just run is the last window, and planned on a Tuesday the
+    last window is the seven days that really happened."""
+    start = today - timedelta(days=7 * n - 1)
+    by_day = store.running_seconds_by_day(start, today)
+    out = []
+    for i in range(n):
+        lo = start + timedelta(days=7 * i)
+        out.append(sum(by_day.get(lo + timedelta(days=d), 0) for d in range(7)) // 60)
+    return out
+
+
+def _week_budget(store: Store, today: date, start: date | None = None
+                 ) -> tuple[int | None, list[str]]:
+    """How many running minutes the week from `start` may hold, and the lines
+    that say why. See `_week_plan`."""
+    budget, lines, _ = _week_plan(store, today, start)
+    return budget, lines
+
+
+def _week_plan(store: Store, today: date, start: date | None = None, *,
+               _depth: int = 0) -> tuple[int | None, list[str], str]:
+    """The week's size from the athlete's own running, read against the
+    history - and its mode: `step`, `hold`, `unload`, `down`, `return` or
+    `default`. A return week holds no hard session (the caller builds it).
+
+    The base is the median of the running weeks among the last four rolling
+    weeks (the last eight if fewer than two of those had a run); a step goes
+    +10 % on it but never more than +10 % over the bigger of the last two
+    weeks; in the four weeks after a comeback the base is the last seven days
+    instead, because the weeks since are climbing. Then the rules: a pause, or
+    a week starting within the first days
+    back (`logic.comeback`, the same state the day's decision reads), makes a
+    return week - 70 %, or 50 % after more than three weeks, of the weeks
+    BEFORE the pause; the load ratio holds or unloads; every fourth week is a
+    down week, but not in the four weeks after a comeback. The most
+    restrictive one sizes the week and the others are named as "also". Each
+    one is a line on the proposal - none of them is the prompt's discretion."""
+    from . import snapshot
+
+    if start is None:
+        start = today + timedelta(days=(7 - today.weekday()) % 7)
+    monday = start - timedelta(days=start.weekday())
+    weeks = _rolling_weeks(store, today, BUDGET_LOOKBACK_WEEKS)
+    cb = snapshot.comeback_state(store, today)
+    signals = store.get_readiness(today).get("signals") or {}
+    f_brake, brake_line = planning.brake(signals.get("acwr"), signals.get("acwr_source"))
+
+    returning = bool(cb) and (cb["phase"] == "pause"
+                              or cb["runs_back"] < logic.RETURN_PHASE_RUNS
+                              or cb["first_back"] + timedelta(days=logic.RETURN_PHASE_DAYS) > start)
+    if returning:
+        factor, line = planning.return_week_due(cb["pause_days"])
+        before = [m for m in _rolling_weeks(store, cb["last_before"], BUDGET_MEDIAN_WEEKS) if m > 0]
+        base = _median(before) if before else planning.RETURN_FLOOR_MIN
+        if cb["pause_days"] > planning.LONG_PAUSE_FLOOR_DAYS:
+            budget = max(1, min(planning.RETURN_FLOOR_MIN, int(round(base * factor))))
+            lines = [f"week sized at ~{budget} min: return week after {cb['pause_days']} days "
+                     f"without running - too long ago for the weeks before to be a base, and "
+                     f"never more than half of them; easy running only, the hard sessions come "
+                     f"back the week after"]
+        else:
+            budget = max(1, int(round(base * factor)))
+            lines = [f"week sized at ~{budget} min from your running weeks before the pause "
+                     f"({', '.join(str(m) for m in before)} min, median {base}): {line}"]
+        if brake_line:
+            lines.append(f"also: {brake_line}")
+        return budget, lines, "return"
+
+    shown = f"oldest first, the last ending {today.isoformat()}"
+    span = weeks[-BUDGET_MEDIAN_WEEKS:]
+    ran = [m for m in span if m > 0]
+    if len(ran) < 2:
+        span = weeks
+        ran = [m for m in weeks if m > 0]
+    if len(ran) < 2:
+        return None, ["week sized from the built-in defaults - fewer than two weeks of running "
+                      "on record to scale to"], "default"
+    # Back from a pause the athlete REBUILDS: at least the first four weeks,
+    # and on until the last seven days are back to most of the level before
+    # the pause (at most twelve weeks). While rebuilding the step grows from
+    # the last seven days, because a median of climbing weeks lags behind the
+    # week just run (96 -> 72 after a full return week; later ~5 % a week
+    # instead of 10), and there is no down week: a down week relieves a full
+    # load, and a rebuild has none (synthetic athletes, a 25-day pause: 68 %
+    # of the old weeks after eight with both lags in place).
+    first_back = cb.get("first_back") if cb else None
+    recently_back = first_back is not None and \
+        (start - first_back).days < planning.DOWN_WEEK_EVERY * 7
+    level = 0
+    if first_back is not None and (start - first_back).days < REBUILD_MAX_WEEKS * 7:
+        before = [m for m in _rolling_weeks(store, cb["last_before"], BUDGET_MEDIAN_WEEKS) if m > 0]
+        level = _median(before) if before else 0
+    # Once a week since the return reached most of the old level, the rebuild
+    # is over for good: the down week that follows dips under it again, and
+    # re-checking each week made that dip a "rebuild" once more.
+    since_back = [m for i, m in enumerate(reversed(weeks))
+                  if today - timedelta(days=7 * i) >= first_back + timedelta(days=6)] \
+        if first_back is not None else []
+    rebuilt = bool(level) and any(m >= REBUILT_SHARE * level for m in since_back)
+    rebuilding = recently_back or bool(level and not rebuilt)
+    if rebuilding and weeks[-1] > 0:
+        base = weeks[-1]
+        basis = (f"from your last 7 days ({base} min): rebuilding after a pause since "
+                 f"{first_back.isoformat()}"
+                 + (f" toward the ~{level} min a week before it" if level else "")
+                 + " - the weeks are climbing and a median of them would lag behind the one "
+                   "just run")
+    else:
+        base = _median(ran)
+        basis = (f"from your last {len(span)} weeks of running "
+                 f"({', '.join(str(m) for m in span)} min, {shown}; median of the running weeks "
+                 f"{base} - a down week or taper among them pulls it down with them)")
+
+    rules: list[tuple[float, str, str]] = []
+    if brake_line:
+        rules.append((f_brake, brake_line, "unload" if f_brake < planning.WEEK_HOLD else "hold"))
+    f_mono, mono_line = planning.monotony_brake(snapshot.monotony_state(store, today))
+    if mono_line:
+        rules.append((f_mono, mono_line, "hold"))
+    # The athlete's word: ill or in pain, now or just behind them - no step up.
+    said = snapshot.check_in_state(store, today)
+    stopped = said and (said.get("after") or any(
+        c["kind"] in logic.STOPS_RUNNING for c in said.get("open") or []))
+    if stopped:
+        rules.append((planning.WEEK_HOLD, f"hold: {logic.check_in_words(said, today)} - no step "
+                                          f"up the week of it", "hold"))
+    due, line = planning.down_week_due(monday)
+    if due and not rebuilding:
+        rules.append((planning.WEEK_DOWN, line, "down"))
+    rules.sort(key=lambda r: r[0])
+    step, mode = (rules[0][0], rules[0][2]) if rules else (planning.WEEK_STEP, "step")
+    budget = int(round(base * step))
+    cap = int(round(RECENT_CAP * max(weeks[-1], weeks[-2])))
+    capped = cap > 0 and budget > cap
+    if capped:
+        budget = cap
+    if not rules:
+        lines = [f"week sized at ~{budget} min {basis} plus 10 % - the 10 % step is a "
+                 f"convention, not a finding"]
+    else:
+        lines = [f"week sized at ~{budget} min {basis}: {rules[0][1]}"]
+        lines += [f"also: {r[1]}" for r in rules[1:]]
+    if capped:
+        lines.append(f"capped at 10 % over the bigger of your last two weeks "
+                     f"({weeks[-2]}, {weeks[-1]} min): the median holds weeks you no longer run")
+    if due and rebuilding:
+        lines.append("no down week while rebuilding after the pause - a down week relieves a full "
+                     "load, and this is not one yet")
+    # A step is a step UP: never smaller than the week planned before it. When
+    # the base switches - four weeks after a comeback, from the last seven days
+    # back to the median of the climbing weeks - the median lags, and a week
+    # labelled a step came out smaller than the one before (153 -> 145 for a
+    # synthetic athlete). Still within the cap: what was planned and not run
+    # does not lift the floor.
+    # The week before is recomputed WITH its own floor and cap - down to
+    # LOOKBACK_WEEKS weeks - or a chain of held weeks lets the third one grow
+    # again (275, 275, 325 in review).
+    if mode == "step" and _depth < LOOKBACK_WEEKS:
+        before, _, _ = _week_plan(store, today - timedelta(days=7), start - timedelta(days=7),
+                                  _depth=_depth + 1)
+        floor = min(before or 0, cap) if cap > 0 else 0
+        if floor > budget:
+            budget = floor
+            lines.append(f"no smaller than the ~{floor} min planned a week ago: a step does not "
+                         f"go down")
+    # Held or unloaded means no bigger than the week planned before it. The
+    # median it holds rises with every week run ABOVE plan - which is exactly
+    # what raised the ratio - so holding the median grew the plan (424 -> 448
+    # for the synthetic overreacher). The week before is recomputed, not
+    # stored: the same rules on the history as it stood a week ago.
+    # A down week is not the yardstick - it is smaller on purpose - so the week
+    # before it is: skipping the comparison instead let a held week jump past
+    # the last regular one (293 -> down 240 -> "hold" 353, synthetic `daily_even`).
+    # Down weeks never come two in a row, so one more week back is enough.
+    if mode in ("hold", "unload") and _depth < LOOKBACK_WEEKS:
+        for back in (1, 2):
+            before, _, before_mode = _week_plan(store, today - timedelta(days=7 * back),
+                                                start - timedelta(days=7 * back),
+                                                _depth=_depth + 1)
+            if before_mode != "down":
+                break
+        if before and before_mode not in ("down", "return", "default") and budget > before:
+            budget = before
+            ago = "a week ago" if back == 1 else "two weeks ago, before the down week"
+            why = (", and they are what raised the ratio" if brake_line and rules
+                   and rules[0][1] == brake_line else "")
+            lines.append(f"no bigger than the ~{before} min planned {ago}: the weeks run "
+                         f"above plan raised the median{why}")
+    return budget, lines, mode
+
+
+#: No session longer than this times the longest run of the last four weeks:
+#: a small budget made of fewer days must not pour into one session twice
+#: the length the athlete has been running.
+SESSION_GROWTH = 1.25
+SESSION_CAP_FLOOR_MIN = 20
+
+
+def _session_cap(store: Store, today: date) -> tuple[int | None, str | None]:
+    """The longest session the week may hold, and the line that says so."""
+    longest = store.longest_run_s(today - timedelta(days=27), today)
+    if not longest:
+        last = store.last_run_day()
+        if last is None:
+            return None, None
+        longest = store.longest_run_s(last - timedelta(days=27), last)
+        if not longest:
+            return None, None
+    minutes = longest // 60
+    cap = max(SESSION_CAP_FLOOR_MIN, int(round(minutes * SESSION_GROWTH)))
+    return cap, (f"no session over ~{cap} min: {int(SESSION_GROWTH * 100)} % of your longest "
+                 f"run in four weeks ({minutes} min)")
+
+
+# ── the athlete's change to the planned week (roadmap 19) ────────────────────
+
+#: What the athlete can do to the planned week.
+CHANGE_ACTIONS = ("move", "change", "remove", "add")
+#: Changes in one proposal: a week of them, and an end for a model's list.
+MAX_CHANGES = 7
+#: The words for how the plan sized a week (`_week_plan`'s mode).
+_MODE_WORDS = {"step": "your recent weeks plus 10 %", "hold": "your recent weeks, held",
+               "unload": "a lighter week for your load ratio", "down": "this cycle's lighter week",
+               "return": "a return week after your pause", "default": "the built-in week"}
+
+
+def _when(day: date) -> str:
+    return f"{WEEKDAYS[day.weekday()]} {day.day} {day:%b}"
+
+
+def _change_day(value, *, today: date) -> date:
+    try:
+        day = date.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError(f"day must be YYYY-MM-DD, got {value!r}") from None
+    _check_day(day, today=today)
+    return day
+
+
+def _whole(value, what: str) -> int:
+    """A whole number from JSON, or a ValueError that says why: `true` is not
+    1, `11.9` is not 11, and `Infinity` is not a number at all."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"{what} must be a whole number, got {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{what} must be a whole number, got {value!r}") from None
+
+
+def _change_minutes(value) -> int:
+    minutes = _whole(value, "minutes")
+    if not 10 <= minutes <= 300:
+        raise ValueError("minutes must be between 10 and 300")
+    return minutes
+
+
+def propose_change(store: Store, edits: list[dict], *, today: date | None = None,
+                   filed_by: str = "athlete") -> dict:
+    """The athlete's change to the planned week, as ONE proposal: what it puts
+    on the calendar (`items`), what it takes off (`replaces`), and what the
+    coach thinks of it (`notes`). Applied after one yes and undone like every
+    other proposal (`apply`, `undo`).
+
+    Each edit is `{"action": "move", "schedule_id", "day"}`, `{"action":
+    "change", "schedule_id", "kind"?, "minutes"?, "day"?}`, `{"action":
+    "remove", "schedule_id"}` or `{"action": "add", "day", "kind", "minutes"}`.
+    A moved session is the same session on the new day; a changed one is built
+    anew (`planning.build_session`).
+
+    The athlete decides. Nothing here refuses a change because the rules would
+    not make it - more volume than the step, two hard days in a row, a run on
+    a rest day: each becomes a note (`change_notes`), and the change is kept.
+    Refused is only what cannot be done: an entry the calendar mirror does not
+    hold, a day that has passed or lies beyond the window, today's entry once
+    today's run is done, and a move of a workout this app did not make - it has
+    no session to put on the new day (it can be taken out, or replaced)."""
+    from . import snapshot
+
+    anchor = today or paths.today()
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("no change given - say what to move, change, take out or add")
+    if len(edits) > MAX_CHANGES:
+        raise ValueError(f"at most {MAX_CHANGES} changes at once")
+    if not all(isinstance(e, dict) and e.get("action") in CHANGE_ACTIONS for e in edits):
+        raise ValueError(f"each change is one of {', '.join(CHANGE_ACTIONS)}")
+    sids = []
+    for e in edits:
+        if e["action"] == "add":
+            continue
+        sids.append(_whole(e.get("schedule_id"), f"{e['action']} needs the schedule id of the "
+                                                  f"calendar entry: schedule_id"))
+    if len(set(sids)) != len(sids):
+        raise ValueError("each calendar entry can be changed once in one proposal")
+    entries = {r["schedule_id"]: r for r in _calendar_entries(store, sids, today=anchor)}
+    snap = snapshot.assemble(store, today=anchor)
+    zones = snap.get("zones") or {}
+    specs = store.workout_specs()
+    ran_today = bool(store.running_seconds_by_day(anchor, anchor))
+
+    def build(kind, minutes) -> planning.SessionSpec:
+        return planning.with_fallback(planning.build_session(
+            str(kind), duration_min=_change_minutes(minutes), zones=zones, today=anchor))
+
+    replaces: list[dict] = []
+    new: list[tuple] = []          # (day, session, the calendar entry it takes the place of)
+    for e in edits:
+        if e["action"] == "add":
+            new.append((_change_day(e.get("day"), today=anchor),
+                        build(e.get("kind") or "easy", e.get("minutes")), None))
+            continue
+        r = entries[_whole(e["schedule_id"], "schedule_id")]
+        if not r.get("workout_id"):
+            # Apply touches an entry only while it still holds the workout it
+            # was filed with; one with none would be refused there, saying
+            # the calendar changed - say the real reason here.
+            raise ValueError(f"\"{r.get('title')}\" has no workout behind it on Garmin (an "
+                             f"entry of a Garmin training plan, say) - change it in Garmin Connect")
+        was = date.fromisoformat(r["day"])
+        if was < anchor:
+            raise ValueError(f"{was} has passed - only what lies ahead can be changed")
+        if was == anchor and ran_today:
+            raise ValueError("today's run is done - change what lies ahead")
+        own = specs.get(r.get("workout_id"))
+        replaces.append(r)
+        if e["action"] == "remove":
+            continue
+        day = _change_day(e["day"], today=anchor) if e.get("day") else was
+        if e["action"] == "move":
+            if own is None:
+                raise ValueError(f"\"{r.get('title')}\" is not a session this app planned, so it "
+                                 f"cannot be moved as it is: use action \"change\" with the new "
+                                 f"\"day\", a kind and minutes - that takes it off and puts one of "
+                                 f"the app's sessions there - or move it in Garmin Connect")
+            if day == was:
+                raise ValueError(f"\"{r.get('title')}\" is on {was} already")
+            try:
+                new.append((day, planning.from_json(own), r))
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"the session behind \"{r.get('title')}\" could not be read - "
+                                 f"take it out and add one instead") from None
+            continue
+        kind = e.get("kind") or (own or {}).get("kind")
+        minutes = e.get("minutes") or (round(int(own.get("estimated_seconds") or 0) / 60)
+                                       if own else None)
+        if own and day == was and kind == own.get("kind") and minutes is not None \
+                and _whole(minutes, "minutes") == round(int(own.get("estimated_seconds") or 0) / 60):
+            raise ValueError(f"\"{r.get('title')}\" is that session as it is - nothing to change")
+        if not kind or not minutes:
+            raise ValueError(f"\"{r.get('title')}\" is not a session this app planned - say the "
+                             f"kind and the minutes of the one that takes its place")
+        new.append((day, build(kind, minutes), r))
+    notes = change_notes(store, anchor, snap, replaces, [(d, sp) for d, sp, _ in new])
+    new.sort(key=lambda x: x[0])
+    # Each old day knows the session that takes its place: apply takes it off
+    # only with that session (iter: two moves clicked after the first new day
+    # had passed took the old day off and put it nowhere).
+    for i, (_, _, r) in enumerate(new):
+        if r is not None:
+            r["for_item"] = i
+    for e in edits:                    # how each entry is changed: for the plain lines
+        if e["action"] != "add":
+            r = entries[_whole(e["schedule_id"], "schedule_id")]
+            r["edit"] = e["action"]
+    p = _file([_item(d, sp) for d, sp, _ in new], replaces=replaces, assumptions=[], zones=zones,
+              notes=notes)
+    # Who filed it - the athlete in the strip, or the coach from their words
+    # (security review: the coach's change was labelled as the athlete's own).
+    p["filed_by"] = "coach" if filed_by == "coach" else "athlete"
+    paths.write_json_atomic(_path(p["id"]), p)
+    return p
+
+
+def change_lines(p: dict) -> list[str]:
+    """The change in plain words, one line per day it touches - what the
+    athlete reads before the yes (live run: "replaces on the calendar ...
+    (schedule 4471209)" was what they got). The details for the watch stay
+    in the preview."""
+    items = p.get("items") or []
+    replaces = p.get("replaces") or []
+    by_item = {r.get("for_item"): r for r in replaces if r.get("for_item") is not None}
+    out = []
+    for i, it in enumerate(items):
+        day = date.fromisoformat(it["day"])
+        name = (it.get("spec") or {}).get("name") or "Session"
+        r = by_item.get(i)
+        if r is None:
+            out.append(f"{_when(day)}: {name} - added")
+        elif r.get("edit") == "move":
+            out.append(f"{_when(day)}: {name} - moved from {_when(date.fromisoformat(r['day']))}")
+        elif r.get("day") == it["day"]:
+            out.append(f"{_when(day)}: {name} - in place of \"{r.get('title') or '?'}\"")
+        else:
+            out.append(f"{_when(day)}: {name} - in place of \"{r.get('title') or '?'}\" on "
+                       f"{_when(date.fromisoformat(r['day']))}")
+    for r in replaces:
+        if r.get("for_item") is None:
+            out.append(f"{_when(date.fromisoformat(r['day']))}: \"{r.get('title') or '?'}\" - taken out")
+    return out
+
+
+def change_notes(store: Store, anchor: date, snap: dict, replaces: list[dict],
+                 new: list[tuple]) -> list[str]:
+    """What the rules think of the athlete's change - said, never enforced.
+
+    About the CHANGE, not the week as it was: a note names a session the
+    change puts on the calendar, or something the change makes worse (more
+    minutes than before and over the plan's size, more hard sessions than
+    before and over two, the week's last hard session gone). The same rules
+    the planner builds a week with: its size (`_week_plan`), 48 hours between
+    hard days with the long run counting as one, the athlete's word
+    (`logic.check_in_blocks`), today's call, the days they cannot run, the
+    longest session (`_session_cap`)."""
+    from . import snapshot
+
+    said = snapshot.check_in_state(store, anchor)
+    decision = snap.get("decision_today") or {}
+    call = decision.get("decision")
+    gone = {int(r["schedule_id"]) for r in replaces}
+    own_kinds = {w["workout_id"]: w["kind"] for w in store.own_workouts() if w["workout_id"]}
+    specs = store.workout_specs()
+    profile = snapshot.load_profile()
+    off = habits.week(profile, athlete_habits(store, anchor)).off_days
+    cap, cap_line = _session_cap(store, anchor)
+    ran_today = bool(store.running_seconds_by_day(anchor, anchor))
+    notes: list[str] = []
+
+    def minutes_of(e: dict) -> int | None:
+        spec = specs.get(e.get("workout_id"))
+        return round(spec["estimated_seconds"] / 60) if spec else None
+
+    def cls(kind: str) -> str:
+        return "hard" if kind in planning.HARD_KINDS else "long" if kind == "long" else "easy"
+
+    for day, spec in new:
+        name = f"{_when(day)} {spec.name}"
+        hard = spec.kind in planning.HARD_KINDS
+        blocked = logic.check_in_blocks(said, anchor, day, hard=hard) if said else None
+        if blocked == logic.NO_RUN_TODAY:
+            notes.append(f"{name}: {logic.check_in_words(said, anchor)} - I would not run while "
+                         f"it holds; rest is what settles it.")
+        elif blocked:
+            notes.append(f"{name}: {logic.check_in_words(said, anchor)} - I would keep it easy "
+                         f"until {_when(logic.check_in_hard_from(said, anchor))}.")
+        if day == anchor and call == "rest" and blocked != logic.NO_RUN_TODAY:
+            notes.append(f"{name}: today's call is Rest - I would not run today.")
+        elif day == anchor and call == "easy" and hard and not blocked:
+            notes.append(f"{name}: today's call is Easy - I would run its easy option today.")
+        if planning.WEEKDAYS[day.weekday()] in off:
+            notes.append(f"{name}: you told the app you cannot run on {day:%A}s.")
+        if cap and spec.estimated_seconds // 60 > cap:
+            notes.append(f"{name}: longer than the plan gives any session now - {cap_line}.")
+        # Counted, never quoted: a calendar title is free text from outside,
+        # and these lines are the ones the coach is told to pass on.
+        there = [e for e in store.get_scheduled_workouts(day, day) if int(e["schedule_id"]) not in gone]
+        if sum(1 for d, _ in new if d == day) > 1:
+            notes.append(f"{_when(day)} would hold two sessions of this change.")
+        if there:
+            notes.append(f"{_when(day)} already holds a session on your calendar - both would be "
+                         f"on it.")
+
+    mondays = sorted({d - timedelta(days=d.weekday()) for d, _ in new}
+                     | {date.fromisoformat(r["day"]) - timedelta(days=date.fromisoformat(r["day"]).weekday())
+                        for r in replaces})
+    last_hard = store.last_hard_day(anchor)
+    for monday in mondays:
+        sunday = monday + timedelta(days=6)
+        ahead = [e for e in store.get_scheduled_workouts(max(monday, anchor), sunday)
+                 if not (ran_today and date.fromisoformat(e["day"]) == anchor)]
+        before = [(date.fromisoformat(e["day"]), planning.calendar_kind(e, own_kinds), minutes_of(e))
+                  for e in ahead]
+        after = [x for x, e in zip(before, ahead, strict=True) if int(e["schedule_id"]) not in gone]
+        mine = [(d, s) for d, s in new if monday <= d <= sunday]
+        after += [(d, cls(s.kind), s.estimated_seconds // 60) for d, s in mine]
+        done = [a for a in store.activity_days(monday, min(anchor, sunday))
+                if "running" in str(a["type"]).lower()] if monday <= anchor else []
+        done_min = sum(a["duration_s"] for a in done) // 60
+        done_hard = sum(1 for a in done if a["hard"])
+        budget, _, mode = _week_plan(store, monday - timedelta(days=1) if monday <= anchor
+                                     else anchor, monday)
+        total_before = done_min + sum(m or 0 for _, _, m in before)
+        total_after = done_min + sum(m or 0 for _, _, m in after)
+        # A workout the app did not make has no known length: a change that
+        # takes one off cannot be weighed, and one that stays is said, not
+        # counted as nothing (iter: the note said 9 % for a week 64 % over).
+        unknown = any(m is None for (_, _, m), e in zip(before, ahead, strict=True)
+                      if int(e["schedule_id"]) in gone)
+        blind = sum(1 for _, _, m in after if m is None)
+        # The maintainer's measure: more than 10 % over last week - besides the
+        # plan's own size, which steps from the weeks before (iter).
+        # ...a week that is over: next week is not measured against this one,
+        # still under way (round 2: "325 % more than last week's ~40 min").
+        last = (sum(store.running_seconds_by_day(monday - timedelta(days=7),
+                                                 monday - timedelta(days=1)).values()) // 60
+                if monday - timedelta(days=1) < anchor else 0)
+        over_last = last > 0 and total_after > last * 1.10
+        over_plan = bool(budget) and total_after > budget * 1.05
+        # Workouts of unknown length are not nothing: near the plan's size with
+        # them, the week is likely over it (round 2: 160 counted, ~250 real).
+        likely_over = bool(blind and budget and total_after >= budget * 0.8)
+        if likely_over and not (over_last or over_plan) and not unknown \
+                and total_after > total_before:
+            notes.append(f"This week would hold ~{total_after} min of running the app can count, "
+                         f"and {blind} workout{'s' if blind > 1 else ''} from your Garmin calendar "
+                         f"whose length it does not know - with {'them' if blind > 1 else 'it'} the "
+                         f"week is likely over the ~{budget} min the plan would give it "
+                         f"({_MODE_WORDS.get(mode, mode)}). More at once than about 10 % is where "
+                         f"overuse injuries start.")
+        if (over_last or over_plan) and not unknown and total_after > total_before:
+            notes.append(
+                f"This week would hold ~{total_after} min of running"
+                + (f" - {round((total_after / last - 1) * 100)} % more than last week's ~{last} min"
+                   if over_last else "")
+                + (f"; the plan would give it ~{budget} min ({_MODE_WORDS.get(mode, mode)})"
+                   if budget else "")
+                + (f", and {blind} workout{'s' if blind > 1 else ''} from your Garmin calendar "
+                   f"whose length the app does not know {'are' if blind > 1 else 'is'} not counted"
+                   if blind else "")
+                + ". More at once than about 10 % is where overuse injuries start; I would add "
+                  "it over two or three weeks.")
+        q_before = done_hard + sum(1 for _, k, _ in before if k == "hard")
+        q_after = done_hard + sum(1 for _, k, _ in after if k == "hard")
+        if q_after > 2 and q_after > q_before:
+            notes.append(f"{q_after} hard sessions this week - the plan holds two at most, so "
+                         f"about 80 % of your running stays easy.")
+        if mode == "return":
+            for d, s in mine:
+                if s.kind in planning.HARD_KINDS:
+                    notes.append(f"{_when(d)} {s.name}: this is a return week after your pause - "
+                                 f"I would keep it easy; the hard sessions come back the week "
+                                 f"after.")
+        elif q_before > 0 and q_after == 0:
+            # What it lost, by name: the session the change takes off. Not the
+            # day's `next_stimulus` - that one already counts the session
+            # being removed as planned, and named the other kind.
+            lost = [own_kinds.get(r.get("workout_id")) for r in replaces
+                    if monday <= date.fromisoformat(r["day"]) <= sunday]
+            lost = [k for k in lost if k in _STIMULUS_WORDS]
+            what = f" - it loses its {_STIMULUS_WORDS[lost[0]]}, the week's stimulus" if lost else ""
+            notes.append(f"This week no longer holds a hard session{what}. Without one the week "
+                         f"keeps your fitness rather than building it; I would keep it, on "
+                         f"another day if this one does not fit.")
+        hard_days = {d: k for d, k, _ in after if k in ("hard", "long")}
+        hard_days.update({a["day"]: "hard" for a in done if a["hard"]})
+        if last_hard and last_hard < monday:
+            hard_days.setdefault(last_hard, "hard")
+        # ...and the two days either side of the week: a long run on the
+        # Sunday before is 24 hours from Monday's intervals (review).
+        for lo, hi in ((monday - timedelta(days=2), monday - timedelta(days=1)),
+                       (sunday + timedelta(days=1), sunday + timedelta(days=2))):
+            for e in store.get_scheduled_workouts(max(lo, anchor), hi):
+                k = planning.calendar_kind(e, own_kinds)
+                if int(e["schedule_id"]) not in gone and k in ("hard", "long"):
+                    hard_days.setdefault(date.fromisoformat(e["day"]), k)
+        for d, s in mine:
+            if cls(s.kind) == "easy":
+                continue
+            close = sorted(o for o in hard_days if o != d and abs((o - d).days) < logic.HARD_SPACING_DAYS)
+            if close:
+                notes.append(f"{_when(d)} {s.name} is {abs((close[0] - d).days) * 24} hours from the "
+                             f"{'long run' if hard_days[close[0]] == 'long' else 'hard session'} on "
+                             f"{_when(close[0])} - hard days sit 48 hours apart; I would put an easy "
+                             f"day between them.")
+    return list(dict.fromkeys(notes))
+
+
+#: How the change's notes name the session the week is due.
+_STIMULUS_WORDS = {"vo2max": "VO2max intervals", "threshold": "threshold reps",
+                   "steady": "steady block (the VO2max measurement)"}
+
+
+def apply(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
+    """Upload, schedule, push, read back, verify - per session, in that order,
+    each step recorded before the next, so a failure half-way leaves a
+    truthful state rather than a workout on Garmin the app does not know it
+    owns. A package is applied session by session and can be applied again to
+    finish what is still missing; what did not make it is a warning naming the
+    day, and the summary never claims a step that did not happen.
+
+    Returns the updated proposal. Never raises for a Garmin-side failure: the
+    text in `error` says what happened and what the athlete can do."""
+    anchor = today or paths.today()
+    store.reap_stale_claims()
+    p = read(proposal_id)
+    if p is None:
+        ids = [x["id"] for x in open_proposals(store)]
+        return {"id": proposal_id, "status": "unknown",
+                "error": (f"no proposal {proposal_id}. Open proposals: "
+                          + (", ".join(ids) if ids else "none - call propose_workout first"))}
+
+    # The CLAIMS are the truth about what reached Garmin, not the file: two
+    # applies writing the same file can lose each other's ids, and the file is
+    # also what a stale reader saw. Reconcile before deciding anything.
+    _reconcile(store, p)
+    pending = [i for i, it in enumerate(p["items"])
+               if not _is_placed(it) and not it.get("taken_off_by")]
+    # A removal Garmin refused is work left too - also once the new session
+    # is up (round 2: "apply again to retry" answered "already applied").
+    if p.get("status") != "open" and not pending and not retry_of(p):
+        done = [str(it["workout_id"]) for it in p["items"] if it.get("workout_id")]
+        return {**p, "error": (f"already applied on {p.get('applied_at')}: workout(s) "
+                               f"{', '.join(done) or '-'} from {p.get('day')}. "
+                               f"Propose again for a new session.")}
+
+    # A proposal file outlives its day, and so does the card's button. Applied
+    # late it was uploaded and scheduled on a day that is gone and reported as
+    # applied: a session no watch will ever offer. Past sessions are skipped;
+    # when nothing else is left, nothing is written at all.
+    past = [i for i in pending if date.fromisoformat(p["items"][i]["day"]) < anchor]
+    if past and len(past) == len(pending):
+        days = ", ".join(sorted({p["items"][i]["day"] for i in past}))
+        return {**p, "error": (f"the day of this proposal is in the past ({days}) - nothing was "
+                               f"put on the watch. Propose again for a day from today on.")}
+    pending = [i for i in pending if i not in past]
+
+    warnings: list[str] = [f"{p['items'][i]['day']} skipped: that day is in the past" for i in past]
+    # Each entry is handled ONCE, ever - `removed` records the outcome and is
+    # saved with the proposal. A resume that unscheduled again would aim a
+    # delete at a calendar id Garmin may have given to something else.
+    #
+    # And once GLOBALLY, not once per process: the calendar step is claimed the
+    # same way a session is, under a reserved index, so two applies racing each
+    # other (a click plus a chat, or an impatient second click after the
+    # browser's timeout) cannot both send the unschedule. Without it the second
+    # one deleted whatever now held that id and then overwrote `removed`.
+    todo = [r for r in p.get("replaces", []) if r.get("removed") is None]
+    retry_replaces = False
+    if todo and not store.claim_proposal_item(proposal_id, REPLACES_CLAIM_INDEX):
+        warnings.append("the calendar entries of this proposal are being handled by another "
+                        "apply - nothing was removed here")
+        todo = []
+    # An entry whose last answer was unclear may have come off - and Garmin
+    # hands calendar ids out again. It is tried again only against a calendar
+    # read fresh from Garmin, never against a mirror that could not be
+    # refreshed then (iter).
+    if any(r.get("unclear") for r in todo):
+        lo, hi = anchor - timedelta(days=CALENDAR_WINDOW[0]), anchor + timedelta(days=CALENDAR_WINDOW[1])
+        try:
+            fresh_cal, complete = garmin.fetch_scheduled_workouts(client, lo, hi)
+        except Exception:  # noqa: BLE001 — unreadable is "not now", never a guess
+            complete = False
+        if complete:
+            store.replace_scheduled_workouts(fresh_cal, lo, hi)
+            # Gone from the calendar read just now: it DID come off, the answer
+            # was lost - recorded as off, so undo can put it back (round 2: the
+            # retry said "did NOT remove ... remove it yourself").
+            for r in [r for r in todo if r.get("unclear")]:
+                if _scheduled_workout_id(store, int(r["schedule_id"]), today=anchor) is None:
+                    r.update(removed=True, restored=None, rev=int(r.get("rev") or 0) + 1)
+                    r.pop("unclear", None)
+                    warnings.append(f"\"{r.get('title')}\" did come off {r.get('day')} - Garmin's "
+                                    f"earlier answer was lost")
+                    _after_removal(store, r, proposal_id, warnings)
+            todo = [r for r in todo if r.get("removed") is None]
+        else:
+            for r in [r for r in todo if r.get("unclear")]:
+                warnings.append(f"\"{r.get('title')}\" on {r.get('day')}: whether it came off is "
+                                f"unclear, and your calendar could not be read to check - try again "
+                                f"later")
+            todo = [r for r in todo if not r.get("unclear")]
+            retry_replaces = True
+    skipped = set(past)
+    for r in todo:
+        sid, wid_was = int(r["schedule_id"]), r.get("workout_id")
+        if r.get("for_item") in skipped:
+            r["removed"] = False
+            warnings.append(f"did NOT remove \"{r.get('title')}\" from {r.get('day')}: the day it "
+                            f"moves to ({p['items'][r['for_item']]['day']}) has passed - it stays")
+            continue
+        # A day that has passed is not changed: a removal filed for Tuesday
+        # and clicked on Thursday took Tuesday's entry off - and undo puts
+        # nothing back on a past day (security review).
+        if str(r.get("day") or "") < anchor.isoformat():
+            r["removed"] = False
+            warnings.append(f"did NOT remove \"{r.get('title')}\" from {r.get('day')}: that day "
+                            f"has passed")
+            continue
+        now_is = _scheduled_workout_id(store, sid, today=anchor)
+        # POSITIVE check: touch it only while the mirror still shows the entry
+        # the athlete agreed to replace. Unknown is not permission.
+        r["rev"] = int(r.get("rev") or 0) + 1
+        if now_is is None or wid_was is None or now_is != wid_was:
+            r["removed"] = False
+            warnings.append(
+                f"did NOT remove schedule {sid} (\"{r.get('title')}\"): the calendar no longer "
+                f"shows the entry the proposal was built on - remove it yourself if you still "
+                f"want it gone")
+            continue
+        try:
+            garmin.unschedule(client, sid)
+        except Exception as exc:  # noqa: BLE001 — the old entry stays, say so
+            # Open for another apply either way: it is checked against the
+            # calendar mirror first (refreshed below), so an entry that did
+            # come off is not aimed at twice (review: a refusal was stored for
+            # good, and an unclear answer was offered again as "stays").
+            r["removed"] = None
+            retry_replaces = True
+            r["unclear"] = not _created_nothing(exc)
+            if _created_nothing(exc):
+                stays = ("both are on the calendar now" if p["items"]
+                         else "it is still on the calendar")
+                warnings.append(f"could not remove \"{r.get('title')}\" from {r.get('day')} "
+                                f"({type(exc).__name__}) - {stays}; apply again to retry")
+            else:
+                warnings.append(f"unclear whether \"{r.get('title')}\" came off {r.get('day')} "
+                                f"({type(exc).__name__}) - apply again: it is checked against your "
+                                f"calendar first")
+            continue
+        r["removed"], r["restored"] = True, None
+        r.pop("unclear", None)
+        # Taken off again after an undo had put it back: the next undo may
+        # put it back again.
+        store.release_proposal_item(proposal_id, RESTORE_CLAIM_INDEX)
+        log.info("unscheduled %s (workout %s) for proposal %s", sid, wid_was, proposal_id)
+        _after_removal(store, r, proposal_id, warnings)
+    # Saved BEFORE the first upload: an unschedule that happened must not be
+    # forgotten because the upload after it failed. Through `_finish`, not a
+    # raw dump - a concurrent apply may have recorded something in between.
+    if todo:
+        p = _finish(store, proposal_id, p, warnings)
+    # ...and only then open for another try: released before the save, a
+    # concurrent apply could read the old file and take the others off again.
+    if retry_replaces:
+        store.release_proposal_item(proposal_id, REPLACES_CLAIM_INDEX)
+
+    failed_first: str | None = None
+    for idx in pending:
+        it = p["items"][idx]
+        spec = planning.from_json(it["spec"])
+        day = date.fromisoformat(it["day"])
+        if it.get("workout_id"):
+            # Uploaded on an earlier run, never given a day. Finish THAT step
+            # instead of uploading the session a second time.
+            _place(store, client, proposal_id, idx, it, spec, day, warnings)
+            continue
+        if not store.claim_proposal_item(proposal_id, idx):
+            if store.claim_state(proposal_id, idx) == "unknown":
+                it["upload_unknown"] = True
+                warnings.append(f"{day} \"{spec.name}\": an earlier apply may have uploaded it "
+                                f"already - look for it in your Garmin library")
+            else:
+                warnings.append(f"{day} \"{spec.name}\" skipped: another apply of this proposal "
+                                f"is already handling it")
+            continue
+        store.mark_proposal_item_sending(proposal_id, idx)
+        try:
+            wid = garmin.upload_workout(client, spec)
+        except Exception as exc:  # noqa: BLE001 — reported, the athlete decides
+            if _created_nothing(exc):
+                store.release_proposal_item(proposal_id, idx)
+                note = "apply the proposal again to retry just this one"
+            else:
+                store.mark_proposal_item_unknown(proposal_id, idx)
+                it["upload_unknown"] = True
+                note = (f"it is unclear whether Garmin created it - look for \"{spec.name}\" in "
+                        f"your Garmin library before proposing it again")
+            log.warning("upload failed for proposal %s item %s: %r", proposal_id, idx, exc)
+            if not failed_first and idx == pending[0]:
+                failed_first = f"upload failed: {type(exc).__name__}: {exc}"
+            warnings.append(f"{day} \"{spec.name}\" NOT uploaded: {type(exc).__name__}: {exc} - "
+                            f"{note}")
+            continue
+        store.record_proposal_item(proposal_id, idx, wid)
+        store.record_workout(wid, name=spec.name, kind=spec.kind, spec_json=json.dumps(it["spec"]))
+        it["workout_id"] = wid
+        p["status"] = "applied"
+        # Ours from this moment, whatever follows - saved through the SAME
+        # merging path as the final write. A plain dump of the local copy here
+        # erased what a concurrent apply had just recorded, which is the bug
+        # `_finish` exists to prevent, reintroduced four lines further down.
+        p = _finish(store, proposal_id, p, warnings)
+        it = p["items"][idx]
+        log.info("uploaded workout %s (\"%s\") for proposal %s", wid, spec.name, proposal_id)
+
+        _place(store, client, proposal_id, idx, it, spec, day, warnings)
+
+    # The Today tab reads the mirror; refresh the window so the new entries are
+    # there now, not after the next sync.
+    start, end = anchor - timedelta(days=CALENDAR_WINDOW[0]), anchor + timedelta(days=CALENDAR_WINDOW[1])
+    try:
+        entries, complete = garmin.fetch_scheduled_workouts(client, start, end)
+        if complete:
+            store.replace_scheduled_workouts(entries, start, end)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"calendar mirror not refreshed ({type(exc).__name__}); ↻ or the "
+                        f"next sync will show it")
+
+    # A change that only takes sessions off has done nothing when none came
+    # off: say so, never a quiet success.
+    if not p["items"] and not any(r.get("removed") for r in p.get("replaces") or []):
+        failed_first = "nothing was taken off the calendar: " + (
+            "; ".join(w for w in warnings if w.startswith(("did NOT", "could not", "unclear")))
+            or "; ".join(f"\"{r.get('title')}\" on {r.get('day')} stays" for r in p.get("replaces") or [])
+            or "nothing to take off")
+    done = _finish(store, proposal_id, p, warnings)
+    return {**done, "error": failed_first} if failed_first else done
+
+
+def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
+           spec, day: date, warnings: list[str]) -> None:
+    """Give an uploaded session a day, push it, read it back. Shared by the
+    first apply and by a resume that found the upload done and the rest not."""
+    wid = int(it["workout_id"])
+    # The scheduling has its own claim, so two resumes cannot both put the same
+    # workout on the calendar twice.
+    if not store.claim_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx):
+        if store.claim_state(proposal_id, SCHEDULE_CLAIM_BASE - idx) == "unknown":
+            it["schedule_unknown"] = True
+            warnings.append(f"{day} \"{spec.name}\": an earlier apply may have put it on the "
+                            f"calendar already - look at {day} in your Garmin calendar")
+        else:
+            warnings.append(f"{day} \"{spec.name}\": another apply is scheduling it")
+        return
+    # The same rule as the upload: the claim goes back only for a failure that
+    # PROVES nothing was placed. Garmin can file the calendar entry and lose the
+    # answer; "apply again" after that was a second entry on the same day.
+    store.mark_proposal_item_sending(proposal_id, SCHEDULE_CLAIM_BASE - idx)
+    try:
+        sid = garmin.schedule(client, wid, day)
+        placed_nothing = False
+        if sid is None:
+            warnings.append(f"\"{spec.name}\" uploaded, but Garmin returned no calendar id - "
+                            f"check whether it really sits on {day}")
+    except Exception as exc:  # noqa: BLE001
+        sid = None
+        placed_nothing = _created_nothing(exc)
+        warnings.append(
+            f"\"{spec.name}\" uploaded but NOT scheduled: {type(exc).__name__}: {exc} - "
+            + ("apply the proposal again to give it a day" if placed_nothing else
+               f"it is unclear whether it is on {day} - look at your Garmin calendar before "
+               f"applying again"))
+    if sid is None and placed_nothing:
+        store.release_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx)
+    elif sid is None:
+        store.mark_proposal_item_unknown(proposal_id, SCHEDULE_CLAIM_BASE - idx)
+        it["schedule_unknown"] = True
+    else:
+        store.record_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx, wid)
+    store.record_workout(wid, name=spec.name, kind=spec.kind, spec_json=json.dumps(it["spec"]),
+                         schedule_id=sid, scheduled_day=day)
+    it["schedule_id"] = sid
+    log.info("scheduled workout %s on %s as %s", wid, day, sid)
+    try:
+        garmin.push_to_device(client, wid)
+        it["pushed"] = True
+    except Exception as exc:  # noqa: BLE001 — the watch may simply be off
+        it["pushed"] = False
+        warnings.append(f"\"{spec.name}\" not pushed to the watch ({type(exc).__name__}) - it "
+                        f"syncs from the calendar on the next connection")
+    try:
+        problems = garmin.verify(spec, garmin.read_back(client, wid))
+    except Exception as exc:  # noqa: BLE001
+        problems = [f"could not read the workout back: {type(exc).__name__}: {exc}"]
+    it["verified"] = not problems
+    warnings.extend(f"MISMATCH on Garmin, {day} \"{spec.name}\": {x}" for x in problems)
+
+
+def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
+    """Take an applied proposal back off the calendar.
+
+    The counterpart the write path was missing: a session could go onto the
+    watch and never come off it again, which makes the first real write a
+    one-way door - and a one-way door is the reason a first real write does
+    not get made. It UNSCHEDULES; the workout stays in the athlete's Garmin
+    library, because deleting is a door of its own and v1 does not open it.
+
+    Only sessions THIS proposal placed, and only those this app uploaded -
+    `runcoach_workouts` is the record, and a calendar id that no longer holds
+    our workout belongs to something else by now."""
+    anchor = today or paths.today()
+    p = read(proposal_id, store)
+    if p is None:
+        return {"id": proposal_id, "status": "unknown",
+                "error": f"no proposal {proposal_id} - nothing to take back"}
+    placed = [it for it in p["items"] if it.get("schedule_id")]
+    to_restore = [r for r in p.get("replaces", []) if r.get("removed") and not r.get("restored")
+                  and r.get("workout_id")]
+    if not placed and not to_restore:
+        return {**p, "error": ("nothing of this proposal is on the calendar"
+                               + (" any more" if p.get("status") == "applied" else ""))}
+
+    ours = {w["workout_id"] for w in store.own_workouts() if w["workout_id"]}
+    warnings: list[str] = []
+    removed = 0
+    for it in placed:
+        sid, wid = int(it["schedule_id"]), it.get("workout_id")
+        # A day that has passed is left as it was - it may have been run
+        # (round 2: undo after the day took a past entry off).
+        if str(it.get("day") or "") < anchor.isoformat():
+            warnings.append(f"{it['day']}: left alone - that day has passed")
+            continue
+        if wid not in ours:
+            warnings.append(f"{it['day']}: workout {wid} is not one this app uploaded - left alone")
+            continue
+        now_is = _scheduled_workout_id(store, sid, today=anchor)
+        if now_is is not None and now_is != wid:
+            warnings.append(f"{it['day']}: schedule {sid} no longer holds workout {wid} - "
+                            f"left alone, the calendar changed")
+            continue
+        try:
+            garmin.unschedule(client, sid)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"{it['day']}: could not take it off ({type(exc).__name__}: {exc})")
+            continue
+        log.info("unscheduled %s (workout %s) undoing proposal %s", sid, wid, proposal_id)
+        it["schedule_id"] = None
+        it["pushed"] = None
+        store.record_workout(wid, name=planning.from_json(it["spec"]).name,
+                             kind=it["spec"]["kind"], spec_json=json.dumps(it["spec"]),
+                             schedule_id=None, scheduled_day=None)
+        # The scheduling claim goes with it, so the proposal can be applied
+        # again later without the claim table refusing the day it just freed.
+        store.release_schedule_claim(proposal_id, p["items"].index(it))
+        removed += 1
+
+    # A change put back only whole: when the session that took the old day's
+    # place was moved on by a later change, had its day, or would not come
+    # off, putting the old day back makes the week hold it twice (iter).
+    if p.get("change") and to_restore:
+        moved_on = [it for it in p["items"] if it.get("taken_off_by")]
+        # Placed as far as anyone knows: a lost answer may mean it is on the
+        # calendar (round 2: undo put Saturday back beside Friday).
+        unsure = [it for it in p["items"] if it.get("schedule_unknown") or it.get("upload_unknown")]
+        if moved_on or unsure or removed < len(placed):
+            why = ("a later change moved it on - undo that one first" if moved_on
+                   else "the session that took its place may be on your calendar - look there "
+                        "first" if unsure
+                   else "the session that took its place stays on the calendar")
+            warnings += [f"\"{r.get('title')}\" is not put back on {r.get('day')}: {why}"
+                         for r in to_restore]
+            to_restore = []
+    restored = _restore_replaced(store, client, proposal_id, to_restore, anchor, warnings)
+
+    start, end = anchor - timedelta(days=CALENDAR_WINDOW[0]), anchor + timedelta(days=CALENDAR_WINDOW[1])
+    try:
+        entries, complete = garmin.fetch_scheduled_workouts(client, start, end)
+        if complete:
+            store.replace_scheduled_workouts(entries, start, end)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"calendar mirror not refreshed ({type(exc).__name__})")
+
+    out = _finish(store, proposal_id, p, warnings)
+    out["undone"] = removed
+    out["restored"] = restored
+    return out
+
+
+def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], anchor: date,
+                      warnings: list[str]) -> list[dict]:
+    """Put back what a swap took off the calendar - the other half of undoing it.
+
+    Undoing a red-day swap removed the easy run and left the day empty: the
+    session the athlete had planned was gone until they went looking for it in
+    their library. Its workout is still there (a swap only unschedules), so it
+    goes back on its day. A day that has passed is left alone, and so is a
+    failure that does not prove nothing was scheduled - "try again" there is a
+    second copy of their session."""
+    if not todo or not store.claim_proposal_item(proposal_id, RESTORE_CLAIM_INDEX):
+        return []
+    done, retry = [], False
+    for r in todo:
+        day = date.fromisoformat(r["day"])
+        if day < anchor:
+            r["restored"], r["rev"] = "past", int(r.get("rev") or 0) + 1
+            warnings.append(f"\"{r.get('title')}\" on {r['day']} is not put back - that day is past")
+            continue
+        try:
+            sid = garmin.schedule(client, int(r["workout_id"]), day)
+        except Exception as exc:  # noqa: BLE001 — reported, the athlete decides
+            if _created_nothing(exc):
+                retry = True
+                warnings.append(f"could not put \"{r.get('title')}\" back on {r['day']} "
+                                f"({type(exc).__name__}) - take it off again to retry")
+            else:
+                r["restored"], r["rev"] = "unknown", int(r.get("rev") or 0) + 1
+                warnings.append(f"unclear whether \"{r.get('title')}\" is back on {r['day']} "
+                                f"({type(exc).__name__}) - look at your Garmin calendar")
+            continue
+        # Back where it was, so the entry is the swap's target again: a new
+        # apply checks it against the calendar and takes it off once more.
+        # Left "removed", the re-apply skipped it, both sessions sat on the day,
+        # and the summary reported a removal that had not happened.
+        r.update(removed=None, restored=True, schedule_id=sid,
+                 rev=int(r.get("rev") or 0) + 1)
+        store.set_workout_schedule(int(r["workout_id"]), sid, day, only_if=None)
+        _untake(int(r["workout_id"]), proposal_id, sid)
+        log.info("put workout %s back on %s as %s for proposal %s", r["workout_id"], day, sid,
+                 proposal_id)
+        done.append(r)
+    if done:
+        store.release_proposal_item(proposal_id, REPLACES_CLAIM_INDEX)
+    if retry:
+        store.release_proposal_item(proposal_id, RESTORE_CLAIM_INDEX)
+    return done
+
+
+def describe_undo(p: dict) -> str:
+    if p.get("error") and not p.get("undone") and not p.get("restored"):
+        return p["error"]
+    n = p.get("undone", 0)
+    lines = [f"Taken off the calendar: {n} session(s). The workout(s) stay in your Garmin "
+             f"library, so applying this proposal again puts them back on a day."
+             if n else "Nothing was taken off the calendar."]
+    lines.extend(f"Put back on the calendar: \"{r.get('title')}\" on {r['day']} - the session "
+                 f"the swap had replaced." for r in p.get("restored") or [])
+    lines.extend(f"  ! {w}" for w in p.get("warnings", []))
+    return "\n".join(lines)
+
+
+def workouts_of(p: dict) -> list[int]:
+    """The Garmin workout ids a proposal put there (empty while open)."""
+    return [int(it["workout_id"]) for it in p.get("items", []) if it.get("workout_id")]
+
+
+def _is_placed(it: dict) -> bool:
+    """A session counts as done only once it is BOTH uploaded and on a day.
+
+    Uploaded alone is a workout in the athlete's library that no watch will
+    ever show. Counting it as finished put the green "On Garmin" pill on a
+    card for a session that never reached the calendar - the athlete could
+    only learn the truth from `runspector doctor`, not from the app."""
+    return bool(it.get("workout_id")) and bool(it.get("schedule_id"))
+
+
+def pending_of(p: dict, today: date | None = None) -> int:
+    """Sessions an apply can still add: not yet uploaded AND scheduled, and
+    neither unclear (a step that may have happened already - applying again is
+    what would write it twice) nor on a day that has passed. This number is
+    the card's "put the remaining N on the watch" and `doctor`'s advice."""
+    anchor = (today or paths.today()).isoformat()
+    return sum(1 for it in p.get("items", []) if not _is_placed(it)
+               and not it.get("upload_unknown") and not it.get("schedule_unknown")
+               and not it.get("taken_off_by")
+               and str(it.get("day") or anchor) >= anchor)
+
+
+def taken_off_workouts() -> set[int]:
+    """This app's workouts whose calendar entry a change or a swap took off on
+    purpose and did not put back - in the library without a day because the
+    athlete moved or removed them, not because a write stopped half way
+    (fresh reader: `doctor` told the athlete to schedule them again)."""
+    out: set[int] = set()
+    for f in paths.proposals_dir().glob("p-*.json"):
+        d = paths.read_json(f)
+        if not isinstance(d, dict):
+            continue
+        for r in d.get("replaces") or []:
+            if isinstance(r, dict) and r.get("removed") is True and r.get("restored") is not True \
+                    and isinstance(r.get("workout_id"), int):
+                out.add(r["workout_id"])
+        for it in d.get("items") or []:
+            if isinstance(it, dict) and it.get("taken_off_by") and isinstance(it.get("workout_id"), int):
+                out.add(it["workout_id"])
+    return out
+
+
+def _after_removal(store: Store, r: dict, proposal_id: str, warnings: list[str]) -> None:
+    """After an entry came off Garmin: the app's record of where its workout
+    sits, and the proposal that put it there, stay true - that week's undo
+    would otherwise aim at a calendar id that is gone. Each step on its own: a
+    local write that fails neither undoes the removal on Garmin nor skips the
+    other step (iter, round 2)."""
+    sid, wid = int(r["schedule_id"]), r.get("workout_id")
+    for step, what in ((lambda: store.set_workout_schedule(wid, None, None, only_if=sid),
+                        "the app's record of it"),
+                       (lambda: _mark_taken_off(wid, sid, proposal_id), "the plan it came from")):
+        try:
+            step()
+        except Exception as exc:  # noqa: BLE001 — Garmin is right; the record lags
+            log.warning("after removing %s: %s not updated: %r", sid, what, exc)
+            warnings.append(f"\"{r.get('title')}\" came off {r.get('day')}, but {what} could not "
+                            f"be updated ({type(exc).__name__})")
+
+
+def _mark_taken_off(workout_id, schedule_id: int, by: str) -> None:
+    """On the proposal that placed THIS calendar entry (`workout_id` at
+    `schedule_id`): a later change, `by`, took it off. That proposal then
+    neither claims the dead calendar id nor offers to put the session back -
+    the athlete moved it on purpose. By the calendar id, not the workout: the
+    same workout scheduled a second time is another entry (round 2)."""
+    _rewrite_items(lambda d, it: (d.get("id") != by and it.get("workout_id") == workout_id
+                                  and it.get("schedule_id") == schedule_id),
+                   lambda it: it.__setitem__("taken_off_by", by))
+
+
+def _untake(workout_id, by: str, schedule_id: int) -> None:
+    """Undo of change `by` put the workout back as `schedule_id`: the proposal
+    it came from holds it again."""
+    def back(it):
+        it.pop("taken_off_by", None)
+        it["schedule_id"] = schedule_id
+
+    _rewrite_items(lambda d, it: it.get("taken_off_by") == by and it.get("workout_id") == workout_id,
+                   back)
+
+
+def _rewrite_items(match, change) -> None:
+    """Read-modify-write of the proposal files whose items `match`. Small
+    local files; one that does not read is left alone."""
+    for f in paths.proposals_dir().glob("p-*.json"):
+        d = paths.read_json(f)
+        if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+            continue
+        hit = False
+        for it in d["items"]:
+            if isinstance(it, dict) and match(d, it):
+                change(it)
+                hit = True
+        if hit:
+            paths.write_json_atomic(f, d)
+
+
+def retry_of(p: dict) -> int:
+    """Calendar entries of an applied proposal that Garmin refused to take
+    off - nothing happened, so another apply may try (`apply`)."""
+    if p.get("status") != "applied":
+        return 0
+    return sum(1 for r in p.get("replaces") or [] if r.get("removed") is None and not r.get("restored"))
+
+
+def describe_result(p: dict) -> str:
+    """One paragraph for the model and the athlete, read from the FLAGS each
+    step wrote - never from the wording of a warning."""
+    warnings = p.get("warnings", [])
+    lines = []
+    for it in p.get("items", []):
+        if not it.get("workout_id"):
+            continue
+        spec = planning.from_json(it["spec"])
+        if it.get("schedule_id"):
+            where = f"scheduled for {it['day']}"
+            tail = (", pushed to the watch." if it.get("pushed")
+                    else ". Not pushed to the watch - it syncs from the calendar.")
+        elif it.get("schedule_unknown"):
+            where = (f"in your Garmin library; whether it is on {it['day']} is unclear - look at "
+                     f"your Garmin calendar")
+            tail = "."
+        else:
+            where = f"in your Garmin library, NOT scheduled for {it['day']}"
+            tail = "."
+        lines.append(f"On Garmin: \"{spec.name}\" (workout {it['workout_id']}) {where}{tail}")
+    for r in p.get("replaces", []):
+        if r.get("removed"):
+            lines.append(f"Removed from the calendar: \"{r.get('title')}\" on {r.get('day')} "
+                         f"(the workout stays in your library).")
+    still = pending_of(p)
+    if still and p.get("status") == "applied":
+        lines.append(f"Still NOT on Garmin: {still} session(s) - apply this proposal again to "
+                     f"add them; what is already there will not be written twice.")
+    lines.extend(f"  ! {w}" for w in warnings)
+    applied = [it for it in p.get("items", []) if it.get("workout_id")]
+    if applied and not warnings and all(it.get("verified") for it in applied):
+        lines.append("  read back from Garmin and verified: structure and targets as proposed.")
+    if p.get("error"):
+        lines.append(p["error"] if not lines else f"  ! {p['error']}")
+    return "\n".join(lines) or (p.get("error") or "nothing to report")

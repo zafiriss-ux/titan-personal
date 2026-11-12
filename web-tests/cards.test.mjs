@@ -1,0 +1,612 @@
+// Pure logic of the coach cards (static/cards.js). cards.js imports ui.js; its
+// token bootstrap catches the missing `location` itself. `renderCard` needs NO
+// DOM (a pure string function) and is therefore tested too — the escaping
+// invariant from the module header would otherwise rest on reading alone.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  truncate, modelShort, metaParts, avgDurationSec, fmtExpectation, groupCards,
+  classify409, todayCard, splitBullets, textPlain, jobsForStrip, isActive, renderCard,
+} from "../src/runspector/web/static/cards.js";
+
+test("truncate", () => {
+  assert.equal(truncate("short", 10), "short");
+  const k = truncate("This is a long sentence with many words in it", 20);
+  assert.ok(k.endsWith("…") && k.length <= 20, k);
+  assert.ok(!/\s…$/.test(k), "no space before the ellipsis");
+  assert.equal(truncate(null, 5), "", "null becomes empty, not 'null'");
+});
+
+test("modelShort", () => {
+  assert.equal(modelShort("claude-opus-5"), "opus-5");
+  assert.equal(modelShort("claude-sonnet-5-20260901"), "sonnet-5", "date suffix is dropped");
+  assert.equal(modelShort(""), "");
+  assert.equal(modelShort(undefined), "");
+});
+
+test("metaParts", () => {
+  const fmt = { day: d => "D:" + d, ago: a => "A:" + a, num: (n, dig) => n.toFixed(dig) };
+  let m = metaParts({ data_through: "2026-09-06", generated_at: "2026-09-06T07:45:01+02:00",
+                      model: "claude-opus-5", cost_usd: 1.7 }, fmt);
+  assert.equal(m[0], "data up to D:2026-09-06", "meta starts with the data status, not with '3 h ago'");
+  assert.equal(m[1], "generated A:2026-09-06T07:45:01+02:00");
+  // No price on the card: `cost_usd` is in the input above and must NOT appear;
+  // nor the model's name - a word without a meaning to the reader (it is in
+  // "How this card was made").
+  assert.deepEqual(m.slice(2), []);
+  m = metaParts({ day: "2026-08-13", written: "2026-08-13T08:16:23" }, fmt);
+  assert.equal(m.join("|"), "D:2026-08-13|generated A:2026-08-13T08:16:23",
+               "card without stamps: day/written as fallback, no model");
+  assert.equal(metaParts({ cost_usd: null, model: "" }, fmt).length, 0, "nothing invented for an empty card");
+});
+
+test("avgDurationSec / fmtExpectation", () => {
+  const J = (status, started, finished) => ({ id: "j", status, started, finished });
+  const jobs = [
+    J("done", "2026-09-06T07:45:00+02:00", "2026-09-06T07:47:00+02:00"),   // 120 s
+    J("done", "2026-09-06T08:00:00+02:00", "2026-09-06T08:04:00+02:00"),   // 240 s
+    J("failed", "2026-09-06T09:00:00+02:00", "2026-09-06T09:30:00+02:00"), // does not count
+    J("running", "2026-09-06T10:00:00+02:00", null),
+    J("done", null, "2026-09-06T11:00:00+02:00"),                          // no `started`
+  ];
+  assert.equal(avgDurationSec(jobs), 180, "average only over finished runs with both stamps");
+  assert.equal(avgDurationSec([]), null);
+  assert.equal(avgDurationSec(null), null);
+  assert.equal(fmtExpectation(180), "~3 min");
+  assert.equal(fmtExpectation(44), "~40 s", "seconds rounded to tens");
+  assert.equal(fmtExpectation(3), "~10 s", "never below 10 s");
+  assert.equal(fmtExpectation(null), "");
+});
+
+test("groupCards", () => {
+  const C = (id, extra = {}) => ({ id, job_id: id, kind: "train-today", ...extra });
+  const cards = [C("j-3", { parent: "j-1" }), C("j-2", { parent: "j-1" }), C("j-1"),
+                 C("j-0", { parent: "j-gone" })];          // orphan: parent not in the list
+  let g = groupCards(cards);
+  assert.equal(g.main.map(c => c.id).join(), "j-1,j-0", "main list: parent + orphan, source order");
+  assert.equal(g.children.get("j-1").map(c => c.id).join(), "j-2,j-3", "children oldest first");
+  assert.ok(!g.children.has("j-gone"), "unknown parents create no entry");
+  g = groupCards([C("j-5", { parent: "j-5" })]);
+  assert.equal(g.main.length, 1, "a self reference lands in the main list");
+  assert.equal(groupCards([]).main.length, 0);
+  assert.equal(groupCards(null).main.length, 0);
+});
+
+test("classify409 switches on the code, never on the message", () => {
+  let k = classify409({ code: "already_running", ref: "j-20260906-074501-a44a", message: "whatever" });
+  assert.deepEqual(k, { type: "running", ref: "j-20260906-074501-a44a" });
+  k = classify409({ code: "card_current", ref: "c-1" });
+  assert.deepEqual(k, { type: "current", ref: "c-1" });
+  assert.equal(classify409({ code: "queue_full" }).type, "queue_full");
+  // The thrown error carries the raw body in `data` as well.
+  assert.equal(classify409({ data: { code: "card_current", ref: "c-2" } }).ref, "c-2");
+  assert.equal(classify409({ message: "already running (j-1)" }).type, "other",
+               "message text alone decides nothing");
+  assert.deepEqual(classify409(undefined), { type: "other", ref: null });
+});
+
+test("todayCard", () => {
+  const H = (id, day, gen, extra = {}) => ({ id, job_id: id, kind: "train-today", day,
+                                             generated_at: gen, ...extra });
+  const cards = [
+    H("j-b", "2026-09-06", "2026-09-06T07:45:01+02:00"),
+    H("j-c", "2026-09-06", "2026-09-06T09:00:00+02:00", { parent: "j-b" }),   // an answer does not count
+    H("j-a", "2026-09-05", "2026-09-05T07:45:01+02:00"),
+    { id: "j-x", job_id: "j-x", kind: "week-review", day: "2026-09-06" },
+  ];
+  let h = todayCard(cards, "2026-09-06");
+  assert.ok(h && h.card.id === "j-b" && h.current === true);
+  h = todayCard(cards, "2026-09-07");
+  assert.ok(h && h.card.id === "j-b" && h.current === false, "next day: same card, but not current");
+  assert.equal(todayCard([cards[3]], "2026-09-06"), null, "other kind → null");
+  assert.equal(todayCard([], "2026-09-06"), null);
+  h = todayCard([H("j-old", "2026-09-06", "2026-09-06T06:00:00+02:00"),
+                 H("j-new", "2026-09-06", "2026-09-06T12:00:00+02:00")], "2026-09-06");
+  assert.equal(h.card.id, "j-new", "same day: the later generated_at wins");
+});
+
+test("splitBullets", () => {
+  const bl = ["a", "b", "c", "d", "e", "f", "g", 7, ""];
+  let t = splitBullets(bl);
+  assert.equal(t.visible.length, 2);
+  assert.equal(t.rest.join(""), "cdefg", "non-strings and empties are dropped");
+  t = splitBullets(bl, 5);
+  assert.equal(t.rest.join(""), "fg");
+  assert.equal(splitBullets(["a", "b"]).rest.length, 0);
+  assert.equal(splitBullets(null).visible.length, 0);
+});
+
+test("textPlain", () => {
+  assert.equal(textPlain("# Briefing\r\n\r\n**Sessions:** 3 today\n\n\n\n- point"),
+               "Briefing\n\nSessions: 3 today\n\n- point");
+  assert.equal(textPlain("<b>x</b>"), "<b>x</b>", "textPlain does NOT escape — esc() does that on render");
+  assert.equal(textPlain(null), "");
+  assert.equal(textPlain("*Briefing* · Wednesday"), "Briefing · Wednesday", "single-asterisk bold goes");
+  assert.equal(textPlain("_34 items in total_"), "34 items in total", "underscore italics go");
+  assert.equal(textPlain(["```", "Unclear: X  -182.75", "```"].join("\n")), "Unclear: X  -182.75");
+  // The more important group: what must NOT be touched.
+  assert.equal(textPlain("3 * 4 = 12"), "3 * 4 = 12", "a single asterisk stays (multiplication)");
+  assert.equal(textPlain("snake_case_name stays"), "snake_case_name stays");
+});
+
+test("jobsForStrip / isActive", () => {
+  const now = new Date("2026-09-06T12:00:00+02:00").getTime();
+  const jl = [
+    { id: "r", status: "running", started: "2026-09-06T11:58:00+02:00" },
+    { id: "q", status: "queued", created: "2026-09-06T11:59:00+02:00" },
+    { id: "f-new", status: "failed", finished: "2026-09-06T03:10:00+02:00" },   // 9 h old
+    { id: "f-old", status: "failed", finished: "2026-09-04T03:10:00+02:00" },   // >24 h
+    { id: "c", status: "cancelled", finished: "2026-09-05T13:00:00+02:00" },    // 23 h old
+    { id: "d-new", status: "done", finished: "2026-09-06T08:00:00+02:00" },
+    { id: "d-old", status: "done", finished: "2026-09-01T08:00:00+02:00" },
+    { status: "running" },                                                       // no id
+  ];
+  assert.equal(jobsForStrip(jl, { now }).map(j => j.id).join(), "r,q,f-new,c");
+  assert.equal(jobsForStrip(jl, { now, finished: true }).map(j => j.id).join(), "r,q,f-new,c,d-new");
+  assert.equal(jobsForStrip(jl, { now, max: 2 }).length, 2);
+  assert.ok(isActive({ status: "queued" }) && !isActive({ status: "done" }) && !isActive(null));
+});
+
+test("renderCard escapes everything that comes from a model, a user or Garmin", () => {
+  const EVIL = "<img src=x onerror=alert(1)>";
+  const card = {
+    id: "c-1", job_id: "j-1", kind: "train-today", day: "2026-09-07",
+    generated_at: "2026-09-07T07:46:00+02:00", model: "claude-opus-5",
+    headline: EVIL, verdict: EVIL, bullets: [EVIL, "second " + EVIL],
+    delta: EVIL, ref: EVIL,
+    feedback: { value: "good", text: EVIL, ts: "2026-09-07T08:00:00+02:00" },
+  };
+  const openHtml = renderCard(card, { open: true });
+  assert.ok(typeof openHtml === "string" && openHtml.length > 0, "renderCard works without a DOM");
+  assert.ok(!openHtml.includes("<img src=x"));
+  // NOT a check for "onerror=alert": after escaping that legitimately stands in
+  // the card as PLAIN TEXT. The invariant is that no `<` of the payload
+  // arrives as markup.
+  const known = /<(?:\/?)(?:article|button|span|h3|div|p|details|summary|input)[^>]*>/gi;
+  assert.ok(!/<img|<script|<\/?[a-z]+ [a-z-]*=/i.test(openHtml.replace(known, "")), "no foreign markup");
+  assert.ok(openHtml.includes("&lt;img"), "the text is there, only escaped");
+  assert.ok(openHtml.includes('aria-pressed="true"'), "feedback value 'good' marks its button");
+
+  const closedHtml = renderCard(card, { open: false });
+  assert.ok(!closedHtml.includes("<img src=x") && closedHtml.includes("&lt;img"));
+  const withChild = renderCard({ ...card, feedback: null },
+                               { open: true, children: [{ ...card, id: "c-2", parent: "c-1" }] });
+  assert.ok(!withChild.includes("<img src=x"), "child cards escape as well");
+  const withRef = renderCard(card, { open: false, refText: () => EVIL });
+  assert.ok(!withRef.includes("<img src=x"), "a refText result is escaped");
+});
+
+test("renderProposal: the preview is escaped, the button is the only write, and it says why it is off", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const p = { id: "p-20260922-101010-abcd", day: "2026-09-24", status: "open",
+              preview: "VO2max 4x4 min <img src=x onerror=alert(1)>\n  warmup  2.6 km  no target",
+              warnings: [] };
+  const html = renderProposal(p, {});
+  assert.ok(html.includes("&lt;img"), "the preview is escaped, not rendered");
+  assert.ok(html.includes('data-apply="p-20260922-101010-abcd"'), "the apply button carries the id");
+  assert.ok(!html.includes("disabled"), "with a session the button is live");
+
+  const off = renderProposal(p, { canApply: false, applyHint: "demo data - no Garmin account" });
+  assert.ok(off.includes("disabled") && off.includes("demo data"), "off, and it says why");
+
+  const done = renderProposal({ ...p, status: "applied", workouts: [900001] }, {});
+  assert.ok(!done.includes("data-apply") && done.includes("On Garmin"), "applied: no button, a pill");
+  assert.ok(done.includes("workout 900001"));
+  assert.equal(renderProposal(null, {}), "");
+
+  const week = renderProposal({ ...p, days: 4 }, {});
+  assert.ok(week.includes("Proposed week") && week.includes("4 sessions"), "a package says so");
+  assert.ok(week.includes("The whole week goes"), "the arm label names the scale of the write");
+  const weekDone = renderProposal({ ...p, days: 4, status: "applied", workouts: [1, 2, 3, 4] }, {});
+  assert.ok(weekDone.includes("4 workouts"));
+  // Applied is not the end of the story: taking it back off is the other half,
+  // and a write that cannot be undone is a write nobody makes the first time.
+  assert.ok(done.includes('data-undo="p-20260922-101010-abcd"'), "applied offers the way back");
+  assert.ok(done.includes("Take off watch"));
+  const offNoSession = renderProposal({ ...p, status: "applied", workouts: [900001] },
+                                      { canApply: false });
+  assert.ok(/data-undo[^>]*disabled/s.test(offNoSession), "and it is off without a login too");
+
+  // "applied" is not "finished": three of four uploaded means one is still
+  // waiting, and the pill used to take away the only button that could add it.
+  const half = renderProposal(
+    { ...p, days: 4, status: "applied", workouts: [1, 2, 3], pending: 1 }, {});
+  assert.ok(half.includes("data-apply"), "a half-applied package keeps its button");
+  assert.ok(half.includes("Put the remaining 1 on watch"));
+  assert.ok(half.includes("3 of 4 on Garmin"), "and says how far it got");
+});
+
+test("renderProposal: a half-applied week can still come back off", async () => {
+  // A package with two of four sessions on Garmin showed only "put the
+  // remaining 2 on watch": the two that were already there had no way back
+  // from the app, only from Claude Code.
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const p = { id: "p-20260921-090000-ab12", status: "applied", days: 4, pending: 2,
+              day: "2026-09-21", preview: "…", workouts: [900001, 900002] };
+  const html = renderProposal(p, {});
+  assert.match(html, /data-apply="p-20260921-090000-ab12"/, "the rest can still be added");
+  assert.match(html, /data-undo="p-20260921-090000-ab12"/, "and what is on can come off");
+});
+
+test("renderProposal: the button that writes says what changes and that it can be undone", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const open = renderProposal({ id: "p-20260921-090000-ab12", status: "open", days: 1,
+                                day: "2026-09-21", preview: "…" }, {});
+  assert.match(open, /nothing else on your calendar changes/);
+  assert.match(open, /Take off watch/);
+  const done = renderProposal({ id: "p-20260921-090000-ab12", status: "applied", days: 1,
+                                pending: 0, workouts: [900001], preview: "…" }, {});
+  assert.doesNotMatch(done, /proposal-net/, "nothing left to write, nothing to reassure about");
+});
+
+test("todayCard: a card made before the athlete checked in is out of date", () => {
+  const card = { kind: "train-today", day: "2026-06-10", snapshot_generated_at: "2026-06-10T05:00:00+00:00" };
+  assert.equal(todayCard([card], "2026-06-10").outdated, false);
+  assert.equal(todayCard([card], "2026-06-10", "train-today", "2026-06-10T06:00:00+00:00").outdated, true);
+  assert.equal(todayCard([card], "2026-06-10", "train-today", "2026-06-10T04:00:00+00:00").outdated, false);
+  assert.equal(todayCard([card], "2026-06-11", "train-today", "2026-06-10T06:00:00+00:00").outdated, false);
+});
+
+/* ── where a point comes from, and how a card was made ───────────────────── */
+
+test("bulletItems: each point keeps its own source, also past an empty one", async () => {
+  const { bulletItems } = await import("../src/runspector/web/static/cards.js");
+  const items = bulletItems({ bullets: ["a", "", "c"],
+                              sources: [{ kind: "measured" }, { kind: "you" }, { kind: "derived" }] });
+  assert.deepEqual(items.map(x => [x.text, x.src?.kind]), [["a", "measured"], ["c", "derived"]]);
+  assert.deepEqual(bulletItems({ bullets: ["old card"] }), [{ text: "old card", src: null }]);
+});
+
+test("sourceBadge: plain words, and the reason when 'your data' is not backed", async () => {
+  const { sourceBadge } = await import("../src/runspector/web/static/cards.js");
+  assert.equal(sourceBadge(null), null);
+  assert.equal(sourceBadge({ kind: "opinion" }), null);
+  const ok = sourceBadge({ kind: "measured", from: "today's readiness", called: true, unmatched: [] });
+  assert.equal(ok.label, "your data");
+  assert.equal(ok.warn, false);
+  assert.match(ok.tip, /today's readiness/);
+  assert.equal(sourceBadge({ kind: "you" }).label, "you said");
+  assert.equal(sourceBadge({ kind: "derived" }).label, "coach's reading");
+  const bad = sourceBadge({ kind: "measured", ref: "get_trend", called: false, unmatched: ["93.4"] });
+  assert.equal(bad.warn, true);
+  assert.match(bad.why, /get_trend, which the coach did not look at/);
+  assert.match(bad.why, /93\.4 is not in the data the coach read - probably worked out by the coach/);
+  // a derived point may hold a number of its own making - no warning
+  assert.equal(sourceBadge({ kind: "derived", unmatched: ["13.7"] }).warn, false);
+});
+
+test("evidenceSummary: what the coach looked at, and how many numbers it backs", async () => {
+  const { evidenceSummary } = await import("../src/runspector/web/static/cards.js");
+  assert.equal(evidenceSummary(null), "");
+  assert.equal(evidenceSummary({ recorded: false }), "not recorded for this card");
+  assert.equal(evidenceSummary({ recorded: true, reads: 1, numbers: 0, unmatched: [] }), "looked at 1 thing");
+  assert.equal(evidenceSummary({ recorded: true, reads: 6, numbers: 16, unmatched: [{}, {}] }),
+               "looked at 6 things · 14 of 16 numbers found in your data");
+  assert.equal(evidenceSummary({ recorded: true, reads: 6, numbers: 9, unmatched: [] }),
+               "looked at 6 things · all 9 numbers found in your data");
+});
+
+test("renderEvidence: every value from the record is escaped, and it says what it is", async () => {
+  const { renderEvidence } = await import("../src/runspector/web/static/cards.js");
+  const evil = "<img src=x onerror=alert(1)>";
+  const html = renderEvidence({
+    recorded: true, complete: true, model: "claude-opus-5",
+    calls: [{ tool: evil, label: evil, args: evil, result: evil, changed: false, error: false },
+            { tool: "apply_workout", label: "a session put on your watch", changed: true, result: "" }],
+    inputs: { about_you: evil, task: evil, rules_sha256: "abcdef01feedbeef", app_version: "0.8.0" },
+    check: { numbers: 3, in_data: 2, unmatched: [{ where: "headline", value: evil }] },
+  });
+  assert.doesNotMatch(html, /<img/, "no tag from the record reaches the page");
+  assert.match(html, /&lt;img/);
+  assert.match(html, /only through this app's own tools/);
+  // The count is in the summary line beside "How this card was made"; inside,
+  // only what was not found.
+  assert.doesNotMatch(html, /2 of 3 numbers on this card/);
+  assert.match(html, /Not found in your data: <b>&lt;img/);
+  assert.match(html, /\(the headline\)/);
+  assert.match(html, /A session put on your watch|a session put on your watch/);
+  assert.match(html, /opus-5 · rules abcdef01 · app 0\.8\.0/);
+  assert.match(renderEvidence({ recorded: false, old: true }), /before the app kept a record/);
+  assert.match(renderEvidence("loading"), /Loading/);
+  assert.match(renderEvidence({ error: "<b>x</b>" }), /&lt;b&gt;/);
+  assert.doesNotMatch(renderEvidence({ recorded: true, calls: [], check: { numbers: 2, unmatched: [] } }),
+                     /Every number on this card/);
+});
+
+test("renderEvidence: a step in words, its tool's name only as a tooltip", async () => {
+  const { renderEvidence } = await import("../src/runspector/web/static/cards.js");
+  const html = renderEvidence({ recorded: true, calls: [
+    { tool: "get_intensity_distribution", label: "your time in heart-rate zones",
+      args: '{"period_days": 84}', result: "x" }] });
+  assert.match(html, /Read your time in heart-rate zones · last 84 days/);
+  assert.doesNotMatch(html, />get_intensity_distribution/);
+  assert.match(html, /title="get_intensity_distribution"/);
+});
+
+test("renderCard: the data date once, at the top", () => {
+  const html = renderCard({ id: "j-7", kind: "train-today", headline: "h", verdict: "v", bullets: ["a"],
+    data_through: "2026-09-06", generated_at: "2026-09-06T07:45:01+02:00" }, { open: true });
+  assert.equal((html.match(/data up to/g) || []).length, 1);
+  assert.match(html, /card-metaline">generated /);
+});
+
+test("renderCard: only the exceptions are marked; the check lives in How this card was made", () => {
+  const html = renderCard({
+    id: "j-1", kind: "train-today", headline: "h", verdict: "v",
+    bullets: ["HRV <b>38</b>", "sleep 93.4", "I would keep it easy"],
+    sources: [{ kind: "measured", from: "today's readiness", called: true, unmatched: [] },
+              { kind: "measured", ref: "get_trend", called: false, unmatched: ["93.4"] },
+              { kind: "derived" }],
+    evidence: { recorded: true, reads: 1, numbers: 2, in_data: 1, unmatched: [{ where: "point 2", value: "93.4" }] },
+  }, { open: true });
+  // "your data" on nearly every line said nothing: points without a mark are data.
+  assert.match(html, /<p class="card-text">HRV &lt;b&gt;38/);
+  assert.doesNotMatch(html, />your data</);
+  assert.doesNotMatch(html, /class="src-why"/, "the audit line is not in the reading flow");
+  assert.match(html, /How this card was made · looked at 1 thing · 1 of 2 numbers found in your data/);
+  assert.match(html, /data-evidence="j-1"/);
+  const old = renderCard({ id: "j-2", kind: "train-today", headline: "h", bullets: ["b"] }, { open: true });
+  assert.doesNotMatch(old, /class="src |How this card was made/, "an old card looks as it did");
+});
+
+test("evidenceSummary: counts every number not found, not only the listed ones", async () => {
+  const { evidenceSummary } = await import("../src/runspector/web/static/cards.js");
+  const listed = Array.from({ length: 12 }, (_, i) => ({ where: "point 1", value: String(i) }));
+  assert.equal(evidenceSummary({ recorded: true, reads: 2, numbers: 30, missing: 18, unmatched: listed }),
+               "looked at 2 things · 12 of 30 numbers found in your data");
+});
+
+test("renderEvidence: a record that was deleted is not called older than the record", async () => {
+  const { renderEvidence } = await import("../src/runspector/web/static/cards.js");
+  assert.match(renderEvidence({ recorded: false, gone: true }), /no longer there/);
+  assert.doesNotMatch(renderEvidence({ recorded: false, gone: true }), /before the app kept/);
+});
+
+test("evidence: an incomplete record checks nothing, and says why a card has none", async () => {
+  const { evidenceSummary, renderEvidence } = await import("../src/runspector/web/static/cards.js");
+  assert.equal(evidenceSummary({ recorded: true, checked: false, reads: 3, numbers: 9, missing: 0 }),
+               "looked at 3 things · record incomplete, numbers not checked");
+  const cut = renderEvidence({ recorded: true, calls: [], check: { checked: false, numbers: 9 } });
+  assert.match(cut, /too long to\s+keep whole/);
+  assert.doesNotMatch(cut, /Every number|Not found there/);
+  assert.match(renderEvidence({ recorded: false, old: true }), /before the app kept a record/);
+  assert.match(renderEvidence({ recorded: false }), /could not record/);
+});
+
+test("evidenceToggle: a failed load is tried again only when the section is opened again", async () => {
+  // A re-render inserts the section already open, and the browser fires
+  // `toggle` for it: loading on an open toggle with a failed record in the
+  // cache looped - fetch, fail, redraw, toggle, fetch - without end.
+  const { evidenceToggle } = await import("../src/runspector/web/static/cards.js");
+  assert.equal(evidenceToggle(true, undefined), "load", "opened, never tried");
+  assert.equal(evidenceToggle(true, "loading"), null);
+  assert.equal(evidenceToggle(true, { recorded: true }), null);
+  assert.equal(evidenceToggle(true, { error: "server gone" }), null, "the redraw after a failure");
+  assert.equal(evidenceToggle(false, { error: "server gone" }), "forget", "closed: the next opening tries again");
+  assert.equal(evidenceToggle(false, { recorded: true }), null, "a loaded record is kept");
+});
+
+test("evidenceBody: a loaded record is in its section open or closed", async () => {
+  // Live use: opened, closed, the page drawn again (the job poll, an Apply),
+  // opened again - an empty section until a reload. The record was drawn only
+  // into an OPEN section, and the second opening loads nothing: it is cached.
+  const { evidenceBody } = await import("../src/runspector/web/static/cards.js");
+  const rec = { recorded: true, calls: [{ tool: "get_training_readiness", result: "HRV 52 ms" }],
+                check: { checked: true, numbers: 0 } };
+  assert.match(evidenceBody(rec), /What came back/);
+  assert.match(evidenceBody("loading"), /\S/, "a load on its way says so");
+  assert.equal(evidenceBody(undefined), "", "never tried: the opening loads it");
+});
+
+test("renderCard: a closed section keeps the record it loaded", async () => {
+  // The sequence from live use, as the page draws it: the record was loaded
+  // when the section was opened; it is closed, and the poll draws the card
+  // again - the section must still hold the record, or opening it again
+  // shows nothing (a second opening loads nothing: it is cached).
+  const { evidenceCache, renderCard: draw } = await import("../src/runspector/web/static/cards.js");
+  evidenceCache.set("j-ev", { recorded: true, calls: [{ tool: "get_trend", result: "HRV 52 ms" }],
+                              check: { checked: true, numbers: 0 } });
+  const html = draw({ id: "j-ev", kind: "train-today", headline: "h", bullets: ["b"],
+                      evidence: { recorded: true, reads: 1, numbers: 0 } }, { open: true });
+  assert.match(html, /data-det="j-ev\|evidence"(?! open)/, "the section is drawn closed");
+  assert.match(html, /What came back/);
+  evidenceCache.delete("j-ev");
+});
+
+test("runningFor: a running job's clock, by the second", async () => {
+  const { runningFor } = await import("../src/runspector/web/static/cards.js");
+  const t0 = Date.parse("2026-11-01T14:00:00Z");
+  assert.equal(runningFor("2026-11-01T14:00:00Z", t0 + 24_000), "for 24 s");
+  assert.equal(runningFor("2026-11-01T14:00:00Z", t0 + 25_400), "for 25 s");
+  assert.equal(runningFor("2026-11-01T14:00:00Z", t0 + 125_000), "for 2 min 05 s");
+  assert.equal(runningFor("2026-11-01T14:00:00Z", t0 + 3_725_000), "for 1 h 2 min");
+  assert.equal(runningFor("not a time", t0), "");
+});
+
+test("jobClock: stops when the strip has not been refreshed for a while", async () => {
+  const { jobClock } = await import("../src/runspector/web/static/cards.js");
+  const t0 = Date.parse("2026-11-01T14:00:00Z");
+  assert.equal(jobClock("2026-11-01T14:00:00Z", " · expect ~50 s", t0 + 5_000, t0 + 30_000),
+               "for 30 s · expect ~50 s");
+  // the poll stopped (hidden tab): the job may long be done - the clock stands still
+  assert.equal(jobClock("2026-11-01T14:00:00Z", "", t0 + 5_000, t0 + 3_600_000), null);
+});
+
+
+test("renderCard: the coach's conclusion stands whole, as a block", () => {
+  const long = "Rest today. ".repeat(30).trim();
+  const html = renderCard({ id: "j-9", kind: "train-today", headline: "h", verdict: long }, { open: false });
+  assert.match(html, /class="card-verdict"/);
+  assert.ok(html.includes(long), "not cut");
+});
+
+test("renderCard: what changed since the last card sits with the further points", () => {
+  const html = renderCard({ id: "j-8", kind: "train-today", headline: "h", verdict: "v",
+    bullets: ["a", "b", "c"], delta: "Sleep is better than yesterday." }, { open: true });
+  assert.doesNotMatch(html, /<summary>Since the last card<\/summary>/);
+  assert.match(html, /1 more point · what changed since the last card/);
+});
+
+/* ── A card as a conversation (roadmap 25) ─────────────────────────────── */
+
+import { renderCheckIn, renderNext, renderTold, NEXT_TITLE, CHECK_IN_TITLE } from "../src/runspector/web/static/cards.js";
+
+test("a next step is a button with the app's own title, the coach's why beside it", () => {
+  const html = renderNext("j-1", [{ action: "plan-week", why: "for your <b>return</b> week" },
+                                  { action: "apply_workout", why: "x" }]);
+  assert.match(html, /data-next="plan-week"[^>]*data-next-from="j-1"/);
+  assert.match(html, />→ Plan my week</);
+  assert.match(html, /for your &lt;b&gt;return&lt;\/b&gt; week/);
+  assert.doesNotMatch(html, /apply_workout/, "a step off the menu is no button");
+  assert.equal(renderNext("j-1", null), "");
+  assert.deepEqual(Object.keys(NEXT_TITLE).sort(), ["plan-week", "train-today", "week-review", "why-vo2max"]);
+});
+
+test("what a card noted says so, with a way to let go", () => {
+  const html = renderTold([{ id: "deadbeef", text: "Has <45> minutes on weekdays", instead: "Has <30>" }]);
+  assert.match(html, /Noted for later<\/span> Has &lt;45&gt; minutes on weekdays/);
+  assert.match(html, /\(instead of: Has &lt;30&gt;\)/);
+  assert.doesNotMatch(renderTold([{ id: "a", text: "x y z" }]), /instead of/);
+  assert.match(html, /data-forget="deadbeef"/);
+  assert.equal(renderTold(null), "");
+});
+
+test("an answer whose card is gone still has a field to ask on", () => {
+  const loose = { id: "j-5", kind: "why-vo2max", parent: "j-gone", question: "q", headline: "h",
+                  verdict: "v", bullets: ["b"] };
+  assert.match(renderCard(loose, { open: true }), /data-fu-card="j-5"/);
+});
+
+test("a next step on an answer is pending on the conversation's card", () => {
+  assert.match(renderNext("j-2", [{ action: "plan-week" }], "j-1"), /data-next-from="j-2" data-next-root="j-1"/);
+});
+
+test("an answer shows the question; the question field stands under the thread", () => {
+  const root = { id: "j-1", kind: "why-vo2max", headline: "h", verdict: "v", bullets: ["a"] };
+  const reply = { id: "j-2", kind: "why-vo2max", parent: "j-1", question: "And the <weight>?",
+                  headline: "h2", verdict: "v2", bullets: ["b"] };
+  const html = renderCard(root, { open: true, children: [reply] });
+  assert.match(html, /class="card-question">You asked: And the &lt;weight&gt;\?/);
+  assert.equal((html.match(/data-fu-card=/g) || []).length, 1, "one field, for the whole thread");
+  assert.ok(html.indexOf("data-fu-card") > html.indexOf("You asked"), "under the answers");
+  assert.doesNotMatch(html, /<summary>Feedback or a follow-up question/);
+  assert.match(html, /placeholder="Ask on…"/);
+});
+
+test("Should I train today? started from a card is the day's card", () => {
+  const c = { id: "j-3", kind: "train-today", parent: "j-1", via: "next", day: "2026-11-01" };
+  assert.equal(todayCard([c], "2026-11-01")?.card.id, "j-3");
+  assert.equal(todayCard([{ ...c, via: null }], "2026-11-01"), null, "an answer in a thread is not");
+});
+
+test("the You tab lists each fact with the question it comes from and a way to let go", async () => {
+  const { toldCard } = await import("../src/runspector/web/static/you.js");
+  const html = toldCard({ told: [{ id: "deadbeef", text: "Runs <early>", day: "2026-11-01",
+                                   said: "I run <early>, can I add a second run?" }] });
+  assert.match(html, /What you told the coach/);
+  assert.match(html, /Runs &lt;early&gt;<\/div>.*from what you asked on 2026-11-01: "I run &lt;early&gt;, can I add a second run\?".*data-forget="deadbeef"/s);
+  assert.match(toldCard({ told: [] }), /Nothing yet/);
+});
+
+test("a card offers the check-in the athlete named as the Today tab's own button", () => {
+  const html = renderCheckIn("pain");
+  assert.match(html, /data-check-in="pain" data-check-in-do="say">Pain</);
+  assert.match(html, /no run while it lasts/);
+  assert.equal(renderCheckIn("fever"), "");
+  assert.equal(renderCheckIn("__proto__"), "");
+  assert.equal(renderCheckIn(null), "");
+  assert.deepEqual(Object.keys(CHECK_IN_TITLE).sort(), ["ill", "pain", "sore", "stressed"]);
+  // The server lists it only on the day the card was written (`jobs.public_cards`).
+  const card = { id: "j-1", kind: "ask", question: "q", headline: "h", verdict: "v", bullets: ["b"],
+                 check_in: "sore", day: "2026-08-20" };
+  assert.match(renderCard(card, { open: true }), /data-check-in="sore"/);
+  assert.doesNotMatch(renderCard({ ...card, check_in: null }, { open: true }), /data-check-in=/);
+});
+
+test("the athlete's question shows as they typed it - 5*3 min is no emphasis", () => {
+  const card = { id: "j-1", kind: "ask", question: "Can I do 5*3 min and 4*4 min this week?",
+                 headline: "h", verdict: "v", bullets: ["b"] };
+  assert.match(renderCard(card, { open: true }), /You asked: Can I do 5\*3 min and 4\*4 min this week\?/);
+});
+
+test("the question field says to wait for an answer on its way, and stays open", async () => {
+  const { renderFollowUp } = await import("../src/runspector/web/static/cards.js");
+  const waiting = renderFollowUp("j-1", { job_id: "j-2" }, 1);
+  assert.match(waiting, /ask on when it is here/);
+  assert.doesNotMatch(waiting, /disabled/, "the server turns a question away - the field never stays shut");
+});
+
+test("a card says when the list for the coach is full", () => {
+  assert.match(renderTold([], true), /Not noted<\/span>\s*your list for the coach is full/);
+  assert.equal(renderTold([], false), "");
+});
+
+test("renderProposal: the athlete's change puts the coach's word next to the button", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const note = "Wed 4 Nov Threshold is 24 hours from the hard session on Tue 3 Nov - hard days sit 48 hours apart.";
+  const p = { id: "p-20261102-120000-abcd", day: "2026-11-04", days: 1, status: "open", change: true,
+              notes: [note], preview: "Wed 2026-11-04: Threshold 3x10 min\n  coach: " + note };
+  const html = renderProposal(p);
+  assert.match(html, /Your change/);
+  assert.match(html, /The coach/);
+  assert.match(html, /hard days sit 48 hours apart/);
+  assert.doesNotMatch(html.split("proposal-steps")[1].split("</pre>")[0], /coach:/,
+                      "said once, next to the button - not again in the steps");
+  assert.match(html, /Put the change on watch/);
+  const fine = renderProposal({ ...p, notes: [], preview: "Fri 2026-11-06: Easy run 24 min" });
+  assert.match(fine, /nothing against it/);
+  const out = renderProposal({ ...p, days: 0, notes: [], preview: "Takes off the calendar: Mon 2026-11-02 \"Easy\"" });
+  assert.match(out, /Take it off the watch/);
+  const done = renderProposal({ ...p, status: "applied", pending: 0, workouts: [] });
+  assert.match(done, /Undo the change/);
+});
+
+test("renderProposal: a change the coach filed is not called the athlete's own", async () => {
+  // Security review: a change the coach filed from a card read "Your change ...
+  // the change stands as you made it".
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const p = { id: "p-20261102-120000-abcd", day: "2026-11-04", days: 0, status: "open", change: true,
+              filed_by: "coach", notes: [], preview: "Takes off the calendar: Wed 2026-11-04 \"Race\"" };
+  const html = renderProposal(p);
+  assert.doesNotMatch(html, /Your change|as you made it/);
+  assert.match(html, /The coach's change/);
+  assert.match(html, /check what it takes off/i);
+  assert.match(renderProposal({ ...p, filed_by: "athlete" }), /Your change/);
+});
+
+test("renderProposal: a change half done offers both the retry and the way back", async () => {
+  // Review: Saturday came off, Friday's upload failed - the card had no undo.
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const p = { id: "p-20261102-120000-abcd", day: "2026-11-06", days: 1, status: "open", change: true,
+              filed_by: "athlete", notes: [], taken_off: 1, pending: 1, workouts: [],
+              preview: "Fri 2026-11-06: Easy run 24 min" };
+  const half = renderProposal(p);
+  assert.match(half, /data-apply=/);
+  assert.match(half, /data-undo=/);
+  const done = renderProposal({ ...p, status: "applied", pending: 0, workouts: [9001], taken_off: 1 });
+  assert.match(done, /Changed on Garmin/);
+  assert.match(done, /Undo the change/);
+});
+
+test("renderProposal: an old day Garmin would not take off gets its own button", async () => {
+  // Round 2: Friday's session was up, Saturday's removal refused - no button
+  // could try again.
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const html = renderProposal({ id: "p-20261102-120000-abcd", day: "2026-11-06", days: 1,
+    status: "applied", change: true, filed_by: "athlete", notes: [], pending: 0, retry_off: 1,
+    taken_off: 0, workouts: [9001], preview: "Fri 2026-11-06: Easy run 24 min" });
+  assert.match(html, /data-apply=/);
+  assert.match(html, /Take the old day off/);
+  assert.match(html, /Undo the change/);
+});
+
+test("renderProposal: a change reads as what happens to each day, the watch's details folded", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const html = renderProposal({ id: "p-20261102-120000-abcd", day: "2026-11-05", days: 1, status: "open",
+    change: true, filed_by: "athlete", notes: [],
+    lines: ["Thu 5 Nov: Easy run 24 min - moved from Fri 6 Nov", "Mon 2 Nov: \"<b>Run</b>\" - taken out"],
+    preview: "Thu 2026-11-05: Easy run 24 min\nreplaces on the calendar: 2026-11-06 (schedule 4471209)" });
+  assert.match(html, /<li>Thu 5 Nov: Easy run 24 min - moved from Fri 6 Nov<\/li>/);
+  assert.match(html, /&lt;b&gt;Run&lt;\/b&gt;/);
+  assert.match(html, /<details[^>]*><summary>What goes to Garmin<\/summary><pre class="proposal-steps">/);
+});
