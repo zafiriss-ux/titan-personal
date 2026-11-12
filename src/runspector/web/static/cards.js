@@ -487,10 +487,19 @@ export function renderCard(c, opts = {}) {
  *  with the reason next to it, so a dead button never has to be explained. */
 //: Long enough for a whole week of Garmin round trips on a slow line.
 const APPLY_TIMEOUT_MS = 180_000;
+const proposalAuthority = new Map();
+
+async function approveNative(id, action) {
+  const a = proposalAuthority.get(id);
+  if (!a) throw new Error("No current authority revision: request a new preview.");
+  return apiPost("/api/plan/authorize", { proposal_id: id, action,
+    revision: a.revision, epoch: a.epoch, digest: a.digest });
+}
 
 
 export function renderProposal(p, opts = {}) {
   if (!p || !p.id) return "";
+  proposalAuthority.set(p.id, p.authority);
   // "applied" is not the same as "finished": a package whose third upload
   // failed is applied AND has sessions waiting. Showing the pill there took
   // away the only button that could add them.
@@ -516,11 +525,11 @@ export function renderProposal(p, opts = {}) {
   const undo = `<button type="button" class="btn btn-quiet" data-undo="${esc(p.id)}"
                data-arm-label="Sure? ${change ? "Your calendar goes back" : "It comes off the calendar"}"${
                  can ? "" : " disabled"}
-               title="Take it off the Garmin calendar - the workout stays in your library">
-         ${change ? "Undo the change" : "Take off watch"}</button>`;
+               title="Cancel from Garmin Connect; the library copy remains and offline watch state is unknown">
+         ${change ? "Undo the change" : "Cancel on Garmin"}</button>`;
   const label = partial && !pending ? "Take the old day off"
     : partial ? `Put the remaining ${esc(pending)} on watch`
-    : removing ? "Take it off the watch" : change ? "Put the change on watch" : "Put on watch";
+    : removing ? "Take it off the watch" : change ? "Put the change on watch" : "Put on Garmin";
   // A change half done - the old day off, the new session not up - can be
   // tried again AND taken back (review: it offered no way back).
   const tookOff = change && Number(p.taken_off || 0) > 0;
@@ -545,7 +554,7 @@ export function renderProposal(p, opts = {}) {
     ? `<div class="note proposal-net">Only what is listed above changes on your Garmin calendar.
        "Undo the change" puts it back as it was; workouts stay in your Garmin library.</div>`
     : `<div class="note proposal-net">Only what is listed above goes to
-    Garmin - nothing else on your calendar changes. "Take off watch" removes it again; the
+    Garmin - nothing else on your calendar changes. "Cancel on Garmin" removes it again; the
     workout stays in your Garmin library.</div>`;
   const notes = (Array.isArray(p.notes) ? p.notes : []).filter(Boolean);
   const yours = byCoach
@@ -582,7 +591,8 @@ async function undoProposal(id, btn) {
   const box = btn?.closest("[data-proposal]");
   box?.querySelectorAll("button").forEach(b => (b.disabled = true));
   try {
-    const r = await apiPost("/api/plan/undo", { proposal_id: id }, APPLY_TIMEOUT_MS);
+    const a = await approveNative(id, "undo");
+    const r = await apiPost("/api/plan/undo", { proposal_id: id, authorization: a.authorization }, APPLY_TIMEOUT_MS);
     toast(String(r?.result || "Taken off the calendar."), { ms: 8000 });
     context.onProposal?.(id, { undone: true });
   } catch (e) {
@@ -608,7 +618,8 @@ async function applyProposal(id, btn) {
     // A week is up to six uploads, each with a schedule, a push and a
     // read-back, plus a Garmin login. The 15 s default had the page report
     // "Not applied" while the server was still writing them.
-    const r = await apiPost("/api/plan/apply", { proposal_id: id }, APPLY_TIMEOUT_MS);
+    const a = await approveNative(id, "apply");
+    const r = await apiPost("/api/plan/apply", { proposal_id: id, authorization: a.authorization }, APPLY_TIMEOUT_MS);
     // A package that stopped half way is not a success story: the toast says
     // so, and the card keeps the button for the rest.
     toast(String(r?.result || "On Garmin."), { ms: 8000, warn: Number(r?.pending || 0) > 0 });
@@ -1344,14 +1355,14 @@ export function dayPanelHtml(cell, { todayIso }) {
       <button type="button" class="linkish" data-plan-close aria-label="Close">Close</button></div>
     ${runs}${planned}${why}${add}
     ${canChange ? `<div class="note">A change is a proposal: the coach says what it thinks of it,
-      and your calendar changes only with "Put on watch".</div>` : ""}
+      and your calendar changes only with "Put on Garmin".</div>` : ""}
   </div>`;
 }
 
 /** The coach's answer to a change asked in words under the strip - shown
  *  there, where it was asked, with the change's own button for the watch
  *  (`proposalHtml`, cards.js `renderProposal`). Live use: "Ask" started a job
- *  and its "Put on watch" sat in a card on the Coach tab, under a job the
+ *  and its "Put on Garmin" sat in a card on the Coach tab, under a job the
  *  athlete had to go and find. `job` and `card` are from /api/state. */
 export function askedHtml(job, card, proposalHtml = "") {
   const close = `<button type="button" class="linkish" data-plan-asked-close>Close</button>`;

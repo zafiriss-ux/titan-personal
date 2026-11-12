@@ -345,6 +345,31 @@ def cmd_doctor(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_writer(args) -> int:
+    from . import write_guard
+    from .store import Store
+    store=Store()
+    try:
+        if args.writer_action=='init':
+            out=write_guard.initialize(store,principal='owner',accepted_policy=args.policy)
+        elif args.writer_action=='authorize':
+            out={'authorization':write_guard.authorize(store,args.proposal,principal='owner',action=args.effect,
+                revision=args.revision,epoch=args.epoch,digest=args.digest)}
+        elif args.writer_action=='backup':
+            out=write_guard.backup(store,args.destination)
+        elif args.writer_action=='restore':
+            out=write_guard.restore_backup(store,args.destination,principal='owner',expected_manifest=args.manifest_sha256)
+        elif args.writer_action=='accept-policy':
+            out=write_guard.accept_policy(store,principal='owner',expected_policy=args.expected_policy,
+                expected_sequence=args.expected_sequence,accepted_policy=args.policy)
+        else:
+            out=write_guard.current(store)
+        print(json.dumps(out,sort_keys=True))
+        return 0
+    except write_guard.Denied as exc:
+        print(json.dumps({'writer_enabled':False,'error':str(exc)}))
+        return 2
+
 def main(argv: list[str] | None = None) -> int:
     _utf8()
     left = paths.legacy_env_left()
@@ -356,6 +381,20 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p=sub.add_parser('writer',help='explicit owner policy acceptance, approval and recovery metadata')
+    p.add_argument('writer_action',choices=['init','status','authorize','backup','restore','accept-policy'])
+    p.add_argument('--policy')
+    p.add_argument('--proposal')
+    p.add_argument('--effect',choices=['apply','undo'])
+    p.add_argument('--revision',type=int)
+    p.add_argument('--epoch',type=int)
+    p.add_argument('--digest')
+    p.add_argument('--destination')
+    p.add_argument('--manifest-sha256')
+    p.add_argument('--expected-policy')
+    p.add_argument('--expected-sequence',type=int)
+    p.set_defaults(fn=cmd_writer)
 
     p = sub.add_parser("login", help="one-time Garmin login (interactive, MFA)")
     p.add_argument("--verify", action="store_true", help="only test the stored session")

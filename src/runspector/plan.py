@@ -225,6 +225,11 @@ def changes_on_calendar(store: Store, *, filed_by: str = "athlete", limit: int =
 
 
 def cleanup() -> int:
+    from .write_guard import lock_for
+    with lock_for(paths.db_path()):
+        return _cleanup_locked()
+
+def _cleanup_locked() -> int:
     """Forget proposals older than the TTL - applied ones too: what they put on
     Garmin is recorded in `runcoach_workouts` and `proposal_items`, which are
     not swept. Only the preview and the card's button go."""
@@ -251,7 +256,17 @@ def _item(day: date, spec: planning.SessionSpec) -> dict:
 
 
 def _file(items: list[dict], *, replaces: list[dict], assumptions: list[str], zones: dict,
-          calendar: list[str] | None = None, notes: list[str] | None = None) -> dict:
+          calendar: list[str] | None = None, notes: list[str] | None = None,
+          store: Store | None = None) -> dict:
+    from .write_guard import lock_for
+    with lock_for(store.path if store is not None else paths.db_path()):
+        return _file_locked(items,replaces=replaces,assumptions=assumptions,zones=zones,
+                            calendar=calendar,notes=notes,store=store)
+
+
+def _file_locked(items: list[dict], *, replaces: list[dict], assumptions: list[str], zones: dict,
+          calendar: list[str] | None = None, notes: list[str] | None = None,
+          store: Store | None = None) -> dict:
     """Write a proposal - one session or a week's package - and return it.
     `items` is the truth; `day`/`days`/`preview` at the top summarise it for
     the card. `notes` makes it the athlete's change to the week
@@ -291,6 +306,12 @@ def _file(items: list[dict], *, replaces: list[dict], assumptions: list[str], zo
     }
     if notes is not None:
         proposal["change"], proposal["notes"] = True, list(notes)
+    if store is not None:
+        from . import write_guard
+        try:
+            write_guard.seal(store, proposal)
+        except write_guard.Denied as exc:
+            proposal['authority_error'] = str(exc)
     cleanup()
     paths.write_json_atomic(_path(proposal["id"]), proposal)
     return proposal
@@ -508,7 +529,7 @@ def propose(store: Store, kind: str, *, distance_km: float | None = None,
                             if blocked == logic.NO_RUN_TODAY else ""))
     return _file([_item(target, spec)],
                  replaces=_calendar_entries(store, list(replaces or []), today=anchor),
-                 assumptions=spacing_notes(store, target, kind, today=anchor), zones=zones)
+                 assumptions=spacing_notes(store, target, kind, today=anchor), zones=zones, store=store)
 
 
 def propose_week(store: Store, *, start: date | None = None, days_per_week: int | None = None,
@@ -638,7 +659,7 @@ def propose_week(store: Store, *, start: date | None = None, days_per_week: int 
                          + "; ".join(f"{e['day']} \"{e['title'] or '?'}\"" for e in busy[:7])
                          + ") - nothing to add without doubling a day or breaking the spacing")
     return _file([_item(d, s) for d, s in sessions], replaces=[],
-                 assumptions=assumptions + notes, zones=zones, calendar=fitted)
+                 assumptions=assumptions + notes, zones=zones, calendar=fitted, store=store)
 
 
 def athlete_habits(store: Store, today: date) -> habits.Habits:
@@ -1046,7 +1067,7 @@ def propose_change(store: Store, edits: list[dict], *, today: date | None = None
             r = entries[_whole(e["schedule_id"], "schedule_id")]
             r["edit"] = e["action"]
     p = _file([_item(d, sp) for d, sp, _ in new], replaces=replaces, assumptions=[], zones=zones,
-              notes=notes)
+              notes=notes, store=store)
     # Who filed it - the athlete in the strip, or the coach from their words
     # (security review: the coach's change was labelled as the athlete's own).
     p["filed_by"] = "coach" if filed_by == "coach" else "athlete"
@@ -1252,6 +1273,9 @@ _STIMULUS_WORDS = {"vo2max": "VO2max intervals", "threshold": "threshold reps",
                    "steady": "steady block (the VO2max measurement)"}
 
 
+from . import write_guard as _write_guard
+
+@_write_guard.controlled('apply')
 def apply(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
     """Upload, schedule, push, read back, verify - per session, in that order,
     each step recorded before the next, so a failure half-way leaves a
@@ -1484,6 +1508,16 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     """Give an uploaded session a day, push it, read it back. Shared by the
     first apply and by a resume that found the upload done and the rest not."""
     wid = int(it["workout_id"])
+    # Verify before scheduling or requesting device delivery. A library copy
+    # with altered executable semantics is never promoted to a calendar entry.
+    try:
+        problems = garmin.verify(spec, garmin.read_back(client, wid))
+    except Exception as exc:
+        problems = [f"could not read back executable workout: {type(exc).__name__}: {exc}"]
+    it['verified'] = not problems
+    if problems:
+        warnings.extend(f'MISMATCH on Garmin, {day} "{spec.name}": {x}' for x in problems)
+        return
     # The scheduling has its own claim, so two resumes cannot both put the same
     # workout on the calendar twice.
     if not store.claim_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx):
@@ -1538,6 +1572,7 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     warnings.extend(f"MISMATCH on Garmin, {day} \"{spec.name}\": {x}" for x in problems)
 
 
+@_write_guard.controlled('undo')
 def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
     """Take an applied proposal back off the calendar.
 
@@ -1812,8 +1847,8 @@ def describe_result(p: dict) -> str:
         spec = planning.from_json(it["spec"])
         if it.get("schedule_id"):
             where = f"scheduled for {it['day']}"
-            tail = (", pushed to the watch." if it.get("pushed")
-                    else ". Not pushed to the watch - it syncs from the calendar.")
+            tail = (", device delivery requested; receipt unknown." if it.get("pushed")
+                    else ". Device receipt unknown; Connect calendar only.")
         elif it.get("schedule_unknown"):
             where = (f"in your Garmin library; whether it is on {it['day']} is unclear - look at "
                      f"your Garmin calendar")

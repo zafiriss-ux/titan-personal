@@ -724,20 +724,30 @@ def test_parse_card_keeps_only_a_well_formed_proposal_id():
 def test_the_click_applies_the_proposal_through_the_same_path_as_the_tool(tmp_path, monkeypatch,
                                                                           today):
     from conftest import FakeGarmin
-    from runspector import garmin, plan
+    from runspector import garmin, plan, write_guard
+    from runspector.models import DailyMetrics
 
     monkeypatch.setenv("RUNSPECTOR_HOME", str(tmp_path))
     app = server.App.__new__(server.App)
     app.db_path = str(tmp_path / "t.db")
     app.store = Store(app.db_path)
     app.demo = False
-    app.token = None
+    app.token = "synthetic-owner-token"
     app.reset_runtime_state()
-    p = _file_proposal(app.store, today)
+    _file_proposal(app.store, today)  # Seed measurements; unapproved old preview remains unwritable.
+    app.store.upsert_daily(DailyMetrics(day=today, hrv_status="BALANCED", sleep_score=82,
+                                       body_battery_high=90, resting_hr=50))
+    write_guard.initialize(app.store, principal="owner", accepted_policy=write_guard.policy_digest())
+    # Its seeded recent hard run makes the current native call EASY. Do not
+    # weaken that rule to make the transport test write a hard prescription.
+    p = plan.propose(app.store, "easy", distance_km=10, today=today)
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
 
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    approval, code = app.authorize_proposal({"proposal_id": p["id"], "action": "apply",
+                                           **p["authority"]})
+    assert code == 200, approval
+    body, code = app.apply_proposal({"proposal_id": p["id"], **approval})
     assert code == 200 and body["ok"] and "On Garmin" in body["result"], body
     assert body["proposal"]["days"] == 1
     assert body["proposal"]["workouts"][0] in [w["workout_id"] for w in app.store.own_workouts()]

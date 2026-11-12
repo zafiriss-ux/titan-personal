@@ -143,6 +143,7 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     from .. import plan
 
     view = {"id": p.get("id") or pid, "day": p.get("day") or "",
+            "authority": p.get("authority"),
             "days": p.get("days", 1), "status": p.get("status") or "open",
             "preview": p.get("preview") or "",
             "workouts": plan.workouts_of(p),
@@ -352,6 +353,18 @@ class App:
             return {"error": str(exc)}, 400
         return {"proposal": _proposal_view(p)}, 200
 
+    def authorize_proposal(self, op: dict) -> tuple[dict, int]:
+        from .. import write_guard
+        if not self.token:
+            return {"error":"authenticated owner token required to approve writes"},403
+        try:
+            token=write_guard.authorize(self.store, str(op.get('proposal_id') or ''),
+                principal='owner', action=op.get('action'),revision=op.get('revision'),
+                epoch=op.get('epoch'),digest=op.get('digest'))
+            return {'authorization':token},200
+        except write_guard.Denied as exc:
+            return {'error':str(exc)},409
+
     def apply_proposal(self, op: dict) -> tuple[dict, int]:
         """The click on the card. The same `plan.apply` the MCP tool calls -
         one write path, two ways for a human to say yes."""
@@ -369,7 +382,7 @@ class App:
         # Garmin session just to be told there was nothing to do.
         if current.get("status") == "applied" and plan.pending_of(current) == 0 \
                 and not plan.retry_of(current):
-            return {"error": plan.apply(self.store, None, pid)["error"],
+            return {"error": f"already applied on {current.get('applied_at')}; nothing repeated",
                     "result": plan.describe_result(current),
                     "proposal": current}, 409
         try:
@@ -377,7 +390,9 @@ class App:
         except Exception as exc:  # noqa: BLE001 — reported to the UI, never fatal
             return {"error": f"Garmin login failed ({type(exc).__name__}) - "
                              f"run `runspector login`, nothing was written"}, 502
-        result = plan.apply(self.store, client, pid)
+        result = plan.apply(self.store, client, pid, authorization=op.get('authorization'))
+        if result.get('status') == 'blocked':
+            return {'error':result['error'],'proposal':result},409
         written, pending = plan.workouts_of(result), plan.pending_of(result)
         # An entry taken off IS a change on Garmin: a move whose upload failed
         # after the old day came off is not "Not applied" (review).
@@ -423,7 +438,9 @@ class App:
         except Exception as exc:  # noqa: BLE001 — reported to the UI, never fatal
             return {"error": f"Garmin login failed ({type(exc).__name__}) - "
                              f"run `runspector login`, nothing was changed"}, 502
-        result = plan.undo(self.store, client, pid)
+        result = plan.undo(self.store, client, pid, authorization=op.get('authorization'))
+        if result.get('status') == 'blocked':
+            return {'error':result['error'],'proposal':result},409
         # Put back counts as undone: a change that only took a session off
         # has nothing to take off again (review).
         return {"ok": bool(result.get("undone") or result.get("restored")),
@@ -761,6 +778,11 @@ class App:
             result = self.store.end_check_in(kind, today)
         else:
             result = self.store.say_check_in(kind, today)
+        from .. import write_guard
+        try:
+            authority=write_guard.current(self.store)
+        except write_guard.Denied as exc:
+            authority={'writer_enabled':False,'reason':str(exc)}
         return {"ok": True, "result": result}, 200
 
     def garmin_sign_in(self, op: dict, *, local: bool) -> tuple[dict, int]:
@@ -1350,6 +1372,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(*self.app.undo_proposal(op))
         if route == "/api/plan/apply":
             return self._json(*self.app.apply_proposal(op))
+        if route == "/api/plan/authorize":
+            return self._json(*self.app.authorize_proposal(op))
         if route == "/api/week/change":
             return self._json(*self.app.change_week(op))
         m = re.match(r"^/api/jobs/(j-[0-9a-z-]+)/cancel$", route)

@@ -92,14 +92,16 @@ class _RecordedMCP(FastMCP):
         if os.environ.get("RUNSPECTOR_UNATTENDED"):
             return await super().call_tool(name, arguments, *args, **kwargs)
         started = time.monotonic()
+        audit_arguments = {k: ('[redacted]' if k == 'authorization' else v)
+                           for k, v in arguments.items()}
         try:
             result = await super().call_tool(name, arguments, *args, **kwargs)
         except Exception as exc:
-            evidence.record_chat_call(name, arguments, ok=False,
+            evidence.record_chat_call(name, audit_arguments, ok=False,
                                       ms=round((time.monotonic() - started) * 1000),
                                       result=f"{type(exc).__name__}: {exc}")
             raise
-        evidence.record_chat_call(name, arguments, ok=True,
+        evidence.record_chat_call(name, audit_arguments, ok=True,
                                   ms=round((time.monotonic() - started) * 1000), result=result)
         return result
 
@@ -382,6 +384,7 @@ def propose_change(
 def apply_workout(
     proposal_id: Annotated[str, Field(pattern=plan.PROPOSAL_ID_PATTERN,
                                       description="The id propose_workout returned.")],
+    authorization: str | None = None,
 ) -> str:
     """WRITE a proposed session to the athlete's Garmin account: upload the
     workout, schedule it on the proposal's day, push it to the watch, then read
@@ -392,13 +395,14 @@ def apply_workout(
     any warning (not pushed because the watch is offline; a mismatch found on
     read-back). A proposal can be applied once; an unknown or used id says so
     and lists the open ones."""
-    return tools.apply_workout(store(), proposal_id)
+    return tools.apply_workout(store(), proposal_id, authorization=authorization)
 
 
 @mcp.tool()
 def undo_workout(
     proposal_id: Annotated[str, Field(pattern=plan.PROPOSAL_ID_PATTERN,
                                       description="The id of a proposal that was applied.")],
+    authorization: str | None = None,
 ) -> str:
     """Take a session (or a whole applied week) back OFF the athlete's Garmin
     calendar. The counterpart of apply_workout: use it when the athlete says
@@ -409,7 +413,7 @@ def undo_workout(
     scheduled are touched; a calendar entry that has changed hands since is
     left alone and reported. Like apply_workout it needs the athlete's explicit
     yes, and it is not available to the app's own card runs."""
-    return tools.undo_workout(store(), proposal_id)
+    return tools.undo_workout(store(), proposal_id, authorization=authorization)
 
 
 @mcp.tool()

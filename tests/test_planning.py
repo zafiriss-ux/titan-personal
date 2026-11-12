@@ -175,23 +175,35 @@ def test_pace_targets_are_metres_per_second_slow_bound_first():
     assert step["targetValueOne"] < step["targetValueTwo"]
 
 
-def test_upload_schedule_readback_and_verify_through_the_fake():
+def test_upload_schedule_readback_and_verify_through_the_fake(monkeypatch):
     """The whole write path against the double: what comes back is what was
     sent, `verify` agrees, and the calendar mirror sees the scheduled day."""
     from datetime import date
 
     client = FakeGarmin()
     spec = build_session("threshold", distance_km=10, zones=ZONES)
-    wid = garmin.upload_workout(client, spec)
+    from runspector import paths, write_guard
+    monkeypatch.setattr(paths, "today", lambda: date(2026, 9, 24))
+    store, proposal, result = _approved_native_write(client, spec)
+    wid = result["items"][0]["workout_id"]
     assert wid >= 900_000
     assert garmin.verify(spec, garmin.read_back(client, wid)) == []
-    sid = garmin.schedule(client, wid, date(2026, 9, 24))
+    sid = result["items"][0]["schedule_id"]
     assert sid
     entries, complete = garmin.fetch_scheduled_workouts(client, date(2026, 9, 20), date(2026, 9, 30))
     assert complete and [e.workout_id for e in entries] == [wid]
-    garmin.push_to_device(client, wid)
     assert client.data["pushed"] == [wid]
-    garmin.unschedule(client, sid)
+    # Fake-only conditional capability; the real provider remains fail-closed.
+    def conditional(s, w):
+        if client.data["schedule"].get(s, {}).get("workoutId") != w:
+            return False
+        client.unschedule_workout(s)
+        return True
+    client.conditional_unschedule_workout = conditional
+    a = proposal["authority"]
+    approval = write_guard.authorize(store, proposal["id"], principal="owner", action="undo",
+        revision=a["revision"], epoch=a["epoch"], digest=a["digest"])
+    plan.undo(store, client, proposal["id"], authorization=approval)
     entries, _ = garmin.fetch_scheduled_workouts(client, date(2026, 9, 20), date(2026, 9, 30))
     assert entries == []
 
@@ -1145,7 +1157,8 @@ def test_the_watch_gets_the_easier_option_as_the_workouts_description():
     assert "description" not in garmin.to_running_workout(easy).to_dict()
     # Through the double: what the watch stores is what was sent, and verify agrees.
     client = FakeGarmin()
-    wid = garmin.upload_workout(client, hard)
+    _, _, result = _approved_native_write(client, hard)
+    wid = result["items"][0]["workout_id"]
     stored = client.get_workout_by_id(wid)
     assert stored["description"] == "If tired: 54 min easy instead."
     assert garmin.verify(hard, stored) == []
@@ -1206,3 +1219,20 @@ def test_easy_where_turns_only_the_quality_sessions_it_names_easy():
     assert len(changed) == sum(1 for d, s in sessions
                                if s.kind in planning.HARD_KINDS and d < start + timedelta(days=3))
     assert changed and "became Easy run" in changed[0], changed
+
+
+def _approved_native_write(client, spec):
+    """Migrate old raw writer tests to actual owner approval, retaining assertions."""
+    from runspector import paths, write_guard
+    from runspector.models import DailyMetrics
+    from runspector.store import Store
+    store = Store()
+    store.upsert_daily(DailyMetrics(day=paths.today(), hrv_status="BALANCED", sleep_score=82,
+                                   body_battery_high=90, resting_hr=50))
+    write_guard.initialize(store, principal="owner", accepted_policy=write_guard.policy_digest())
+    proposal = plan._file([plan._item(paths.today(), spec)], replaces=[], assumptions=[], zones={}, store=store)
+    a = proposal["authority"]
+    approval = write_guard.authorize(store, proposal["id"], principal="owner", action="apply",
+                                    revision=a["revision"], epoch=a["epoch"], digest=a["digest"])
+    result = plan.apply(store, client, proposal["id"], authorization=approval)
+    return store, proposal, result

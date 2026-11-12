@@ -905,7 +905,10 @@ def to_running_workout(spec):
 def upload_workout(client, spec) -> int:
     """Upload; returns Garmin's workout id. Raises on failure - the caller
     reports it, nothing here guesses."""
-    res = client.upload_running_workout(to_running_workout(spec))
+    from .write_guard import effect
+    with effect('upload', {}) as receipt:
+        res = client.upload_running_workout(to_running_workout(spec))
+        receipt['provider_workout_id'] = (res or {}).get('workoutId')
     wid = (res or {}).get("workoutId")
     if not wid:
         raise RuntimeError(f"upload returned no workoutId: {str(res)[:200]}")
@@ -913,17 +916,27 @@ def upload_workout(client, spec) -> int:
 
 
 def schedule(client, workout_id: int, day: date) -> int | None:
-    res = client.schedule_workout(int(workout_id), day.isoformat())
+    from .write_guard import effect
+    with effect('schedule', {'workout_id':int(workout_id),'day':day.isoformat()}) as receipt:
+        res = client.schedule_workout(int(workout_id), day.isoformat())
+        receipt['provider_schedule_id'] = (res or {}).get('workoutScheduleId')
     sid = (res or {}).get("workoutScheduleId")
     return int(sid) if sid else None
 
 
 def unschedule(client, schedule_id: int) -> None:
-    client.unschedule_workout(int(schedule_id))
+    from .write_guard import effect, owner_target, Denied
+    wid, remote = owner_target(client, int(schedule_id))
+    with effect('unschedule', {'schedule_id':int(schedule_id),'workout_id':wid,'remote':remote}):
+        conditional = getattr(client, 'conditional_unschedule_workout')
+        if not conditional(int(schedule_id), wid):
+            raise Denied('remote identity changed at conditional cancellation')
 
 
 def push_to_device(client, workout_id: int) -> None:
-    client.push_workout_to_device(int(workout_id))
+    from .write_guard import effect
+    with effect('device_push_request', {'workout_id':int(workout_id)}):
+        client.push_workout_to_device(int(workout_id))
 
 
 #: There is deliberately NO `delete_workout` wrapper. v1 has no delete path -
@@ -963,44 +976,101 @@ def _same_value(got, want) -> bool:
 
 
 def verify(spec, dto: dict) -> list[str]:
-    """What the athlete's watch would actually do, checked against what was
-    meant. Empty list = the upload is the spec.
+    """Validate executable semantics, accepting numeric id/key equivalence and
+    a genuinely equivalent fully-unrolled repeat encoding. Display metadata is
+    ignored; ambiguous/unsupported units and missing executable fields fail.
+    Expected execution comes directly from SessionSpec, not the DTO builder.
+    """
+    import math
+    from .planning import Repeat
 
-    Structure AND numbers. The structural checks are the three things that went
-    wrong in practice: a target on a recovery step, a rep count that is not the
-    one confirmed, a work step that lost its target. The numbers are checked
-    because the targets ride on the vendor model as EXTRA fields (`zoneNumber`,
-    `targetValueOne/Two` — `ExecutableStep` allows extras); nothing in the
-    library type-checks them, so a renamed field or a stricter model would drop
-    them silently while every structural check still passed. Comparing against
-    `_target_dto` of the same spec is the only thing that can see that: zone 5
-    arriving as zone 2 is exactly the failure this read-back exists for."""
-    problems: list[str] = []
-    want = spec.flat_steps()
-    got = _flat_dto_steps(dto)
-    if len(got) != len(want):
-        return [f"step count differs: watch has {len(got)}, spec has {len(want)}"]
-    for w_, g in zip(want, got, strict=True):
-        key = ((g.get("stepType") or {}).get("stepTypeKey") or "").lower()
-        tkey = ((g.get("targetType") or {}).get("workoutTargetTypeKey") or "no.target")
-        order = g.get("stepOrder")
-        if key != w_.kind:
-            problems.append(f"step {order}: is {key!r}, expected {w_.kind!r}")
-        if w_.kind == "recovery" and tkey != "no.target":
-            problems.append(f"step {order}: recovery carries a target ({tkey})")
-        wanted = _target_dto(w_.target)
-        want_key = wanted["targetType"]["workoutTargetTypeKey"]
-        if w_.target and tkey == "no.target":
-            problems.append(f"step {order}: work step lost its target")
-        elif w_.target and tkey != want_key:
-            problems.append(f"step {order}: target is {tkey}, expected {want_key}")
-        elif w_.target:
-            for field in ("zoneNumber", "targetValueOne", "targetValueTwo"):
-                if field in wanted and not _same_value(g.get(field), wanted[field]):
-                    problems.append(f"step {order}: {field} is {g.get(field)!r}, "
-                                    f"expected {wanted[field]!r}")
-    reps_want = [b.iterations for b in spec.blocks if hasattr(b, "iterations")]
-    reps_got = sorted({g["_reps"] for g in got if "_reps" in g})
-    if reps_want and reps_got != sorted(set(reps_want)):
-        problems.append(f"repeat count differs: watch {reps_got}, spec {reps_want}")
-    return problems
+    def enum(value, id_field, key_field, mapping):
+        if not isinstance(value, dict): raise ValueError('required enum missing')
+        by_id = mapping.get(value.get(id_field))
+        by_key = str(value.get(key_field) or '').lower()
+        if by_key and by_key not in mapping.values(): raise ValueError('unsupported enum key')
+        if by_id and by_key and by_id != by_key: raise ValueError('conflicting enum id/key')
+        result = by_key or by_id
+        if not result: raise ValueError('missing/unknown executable enum')
+        return result
+
+    def number(value):
+        if isinstance(value, bool): raise ValueError('boolean numeric field')
+        result = float(value)
+        if not math.isfinite(result): raise ValueError('non-finite numeric field')
+        return result
+
+    try:
+        if not isinstance(dto, dict): raise ValueError('workout DTO missing')
+        segments = dto.get('workoutSegments')
+        if not isinstance(segments, list) or len(segments) != 1: raise ValueError('running segment missing/extra')
+        seg = segments[0]
+        if enum(seg.get('sportType'),'sportTypeId','sportTypeKey',{1:'running'}) != 'running':
+            raise ValueError('sport mismatch')
+        expected = []
+        def want(step):
+            if (step.seconds is None) == (step.meters is None): raise ValueError('invalid canonical termination')
+            end, value = ('time',step.seconds) if step.seconds is not None else ('distance',step.meters)
+            target = _target_dto(step.target)
+            return (step.kind,end,number(value),target)
+        for block in spec.blocks:
+            if isinstance(block, Repeat):
+                for _ in range(block.iterations): expected.extend(want(x) for x in block.steps)
+            else: expected.append(want(block))
+        actual = []
+        orders = []
+        kinds={1:'warmup',2:'cooldown',3:'interval',4:'recovery',5:'rest',6:'repeat'}
+        targets={1:'no.target',4:'heart.rate.zone',6:'pace.zone'}
+        def expand(steps):
+            result=[]
+            if not isinstance(steps,list) or not steps: raise ValueError('steps missing')
+            for step in steps:
+                order=number(step.get('stepOrder'))
+                if int(order)!=order or order<0 or (orders and order<=orders[-1]):
+                    raise ValueError('step ordering/membership invalid')
+                orders.append(order)
+                kind=enum(step.get('stepType'),'stepTypeId','stepTypeKey',kinds)
+                if kind=='repeat':
+                    count=number(step.get('numberOfIterations'))
+                    if count!=int(count) or count<1 or count>10000: raise ValueError('invalid repeat count')
+                    end=step.get('endCondition') or {}
+                    if end and enum(end,'conditionTypeId','conditionTypeKey',{7:'iterations'})!='iterations':
+                        raise ValueError('repeat termination mismatch')
+                    if step.get('endConditionValue') is not None and number(step['endConditionValue'])!=count:
+                        raise ValueError('repeat count differs: fields conflict')
+                    children=expand(step.get('workoutSteps'))
+                    if len(children)*count>10000: raise ValueError('expanded workout too large')
+                    result.extend(children*int(count))
+                    continue
+                if step.get('workoutSteps'): raise ValueError('executable step has repeat children')
+                end=enum(step.get('endCondition'),'conditionTypeId','conditionTypeKey',{2:'time',3:'distance'})
+                value=number(step.get('endConditionValue'))
+                if value<=0: raise ValueError('invalid executable termination')
+                units=step.get('endConditionUnit')
+                if units is not None and units not in ({'s','seconds'} if end=='time' else {'m','meters'}):
+                    raise ValueError('unsupported termination units')
+                target=enum(step.get('targetType'),'workoutTargetTypeId','workoutTargetTypeKey',targets)
+                result.append((kind,end,value,target,step))
+            return result
+        actual=expand(seg.get('workoutSteps'))
+        if len(actual)!=len(expected): return ['repeat count differs or step membership differs']
+        problems=[]
+        for index,(want_,got) in enumerate(zip(expected,actual,strict=True),1):
+            kind,end,value,target=want_
+            got_kind,got_end,got_value,got_target,raw=got
+            index=raw['stepOrder']
+            if (kind,end)!=(got_kind,got_end):problems.append(f'step {index}: type/order/end condition differs')
+            if abs(value-got_value)>1e-6:problems.append(f'step {index}: termination value differs')
+            target_key=target['targetType']['workoutTargetTypeKey']
+            if got_target!=target_key:
+                problems.append(f'step {index}: target is {got_target}, expected {target_key}'
+                    + ('; recovery carries a target' if kind=='recovery' else '')
+                    + ('; work step lost its target' if got_target=='no.target' and target_key!='no.target' else ''))
+            for field in ('zoneNumber','targetValueOne','targetValueTwo'):
+                if field in target:
+                    if field not in raw or abs(number(raw[field])-number(target[field]))>(_SPEED_EPS if target_key=='pace.zone' else 1e-6):
+                        problems.append(f'step {index}: {field} is {raw.get(field)!r}, expected {target[field]!r}')
+                elif raw.get(field) not in (None,0):problems.append(f'step {index}: unexpected target field {field}')
+        return list(dict.fromkeys(problems))
+    except (ValueError,TypeError,KeyError,OverflowError) as exc:
+        return [f'invalid executable workout: {exc}']

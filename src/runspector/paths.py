@@ -324,6 +324,11 @@ _REPLACE_ATTEMPTS = 6
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
+    from .write_guard import lock_for
+    with lock_for(db_path()):
+        _write_json_atomic(path,data)
+
+def _write_json_atomic(path: Path, data: dict) -> None:
     """Write atomically, via a temp file in the same directory. Shared by the
     job and card files, the proposals and the Garmin account settings.
 

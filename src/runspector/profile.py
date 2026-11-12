@@ -138,7 +138,8 @@ def write(data: dict) -> None:
 
 def save(patch: dict) -> dict:
     """Validate and write. Returns the new profile."""
-    with _LOCK:
+    from .write_guard import lock_for
+    with lock_for(paths.db_path()), _LOCK:
         new = validate(patch, load())
         write(new)
         return new
@@ -167,7 +168,8 @@ def keep_told(items: list[dict], *, job: str, day: str) -> list[dict]:
     it took the place of a different fact."""
     import secrets
 
-    with _LOCK:
+    from .write_guard import lock_for
+    with lock_for(paths.db_path()), _LOCK:
         data = load()
         current = told(data)
         before = list(current)      # what each item may replace: never one added in this call
@@ -199,7 +201,8 @@ def forget_told(entry_id: str) -> dict | None:
     and the records), None when there is no such fact."""
     if not isinstance(entry_id, str) or not _ID_RE.fullmatch(entry_id):
         return None
-    with _LOCK:
+    from .write_guard import lock_for
+    with lock_for(paths.db_path()), _LOCK:
         data = load()
         current = told(data)
         gone = next((e for e in current if e["id"] == entry_id), None)

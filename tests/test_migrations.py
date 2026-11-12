@@ -12,7 +12,7 @@ from conftest import make_activity, make_day
 from runspector import paths
 from runspector.store import Store
 
-SCHEMA_VERSION = 6   # 0001 init, 0002 runcoach_workouts (provenance), 0003 proposal_items (claims),
+SCHEMA_VERSION = 8   # Adds explicit policy lifecycle; previous migrations unchanged.
 #                      0004 load balance, 0005 Garmin's readiness and body weight, 0006 check-ins
 
 

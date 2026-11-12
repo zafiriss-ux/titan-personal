@@ -109,6 +109,13 @@ class Store:
 
     @contextmanager
     def _conn(self):
+        from .write_guard import lock_for
+        with lock_for(self.path):
+            with self._locked_conn() as conn:
+                yield conn
+
+    @contextmanager
+    def _locked_conn(self):
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = lambda cur, row: {c[0]: row[i] for i, c in enumerate(cur.description)}
         conn.execute("PRAGMA foreign_keys = ON")

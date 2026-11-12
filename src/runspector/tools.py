@@ -1044,7 +1044,7 @@ def _unattended_refusal(what: str) -> str | None:
             f"it happens, so there is no yes to be had - the athlete decides on the card.")
 
 
-def undo_workout(store: Store, proposal_id: str) -> str:
+def undo_workout(store: Store, proposal_id: str, authorization: str | None = None) -> str:
     """Take an applied proposal back off the Garmin calendar."""
     import os
 
@@ -1062,10 +1062,10 @@ def undo_workout(store: Store, proposal_id: str) -> str:
     except Exception as exc:  # noqa: BLE001 — a tool returns text, never an exception
         return (f"Garmin login failed ({type(exc).__name__}) - nothing was changed. "
                 f"Ask the athlete to run `runspector login`, then try again.")
-    return plan.describe_undo(plan.undo(store, client, proposal_id, today=paths.today()))
+    return plan.describe_undo(plan.undo(store, client, proposal_id, today=paths.today(), authorization=authorization))
 
 
-def apply_workout(store: Store, proposal_id: str) -> str:
+def apply_workout(store: Store, proposal_id: str, authorization: str | None = None) -> str:
     """Write ONE proposal to Garmin. The only tool that changes the account."""
     import os
 
@@ -1086,7 +1086,7 @@ def apply_workout(store: Store, proposal_id: str) -> str:
     except Exception as exc:  # noqa: BLE001 — a tool returns text, never an exception
         return (f"Garmin login failed ({type(exc).__name__}) - nothing was written. "
                 f"Ask the athlete to run `runspector login`, then apply again.")
-    return plan.describe_result(plan.apply(store, client, proposal_id, today=paths.today()))
+    return plan.describe_result(plan.apply(store, client, proposal_id, today=paths.today(), authorization=authorization))
 
 
 #: How far back the athlete can date a check-in ("since Monday").
