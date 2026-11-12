@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+dist/
+build/
+*.egg-info/
+node_modules/
+.coverage
+.coverage.*
+htmlcov/
+
+# local data, credentials and evidence output never belong in the repo
+.runspector/
+*.db
+*.db-wal
+*.db-shm
+.env
+.titan-state/
