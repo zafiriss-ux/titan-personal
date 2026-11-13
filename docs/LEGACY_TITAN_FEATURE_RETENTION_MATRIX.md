@@ -96,7 +96,7 @@ code from it is copied here.
 | LF-33 | Outcome tracking and per-athlete threshold calibration | Experimental | Absent | REDESIGN | Later |
 | LF-34 | Human overrides and athlete feedback | Implemented | Partial (V03, V04) | CARRY FORWARD | M1 |
 | LF-35 | Athlete pattern memory | Partially implemented | Absent | REDESIGN | M1 |
-| LF-36 | Garmin workout creation and scheduling | Absent in legacy | Explicit (V08, V12) | CARRY FORWARD | M2 / R2 |
+| LF-36 | Garmin workout creation and scheduling | Not a legacy feature (V8-native) | Explicit (V08, V12) | N/A (not counted) | M2 / R2 |
 | LF-37 | Telegram briefing, commands and alerts | Implemented | Explicit (V11) | REDESIGN | M4 / R2 |
 | LF-38 | Web dashboard and HTTP API | Partially implemented | Explicit (V10, V15) | REDESIGN | M4 |
 | LF-39 | Terminal menu, setup wizard and operator console | Implemented | Partial (V10) | REDESIGN | M4 |
@@ -115,8 +115,15 @@ code from it is copied here.
 | LF-52 | Docker and service deployment stack | Implemented | Absent | EXPLICITLY EXCLUDE | — |
 | LF-53 | Other wearables and multisport adapters | Documentation-only | Absent | EXPLICITLY EXCLUDE | — |
 
-Totals: 17 CARRY FORWARD, 31 REDESIGN, 5 EXPLICITLY EXCLUDE. All 53 Owner
-decisions Pending.
+Totals: 52 legacy features: 16 CARRY FORWARD, 31 REDESIGN, 5 EXPLICITLY
+EXCLUDE. LF-36 is listed only for completeness and is not counted: it is not a
+legacy feature (see its record). All Owner decisions Pending.
+
+Revision note (2026-11-13, after the audit of `335888c`): the first version
+counted LF-36 as a CARRY FORWARD legacy feature, giving 53 features and 17
+CARRY FORWARD. That overstated what the legacy system contributes; the counts
+above are corrected. LF-12, LF-27 and LF-52 were clarified. No disposition
+changed otherwise.
 
 ## 4. Feature records
 
@@ -287,6 +294,7 @@ ends with **Owner decision: Pending**.
 - **V8 coverage:** Absent.
 - **Proposed disposition:** REDESIGN.
 - **Rationale:** valuable safety and accuracy feature not named in V8. Rebuild as a reviewed adjustment applied to the single zone model (LF-11). Needs a V07 addition, proposed as an amendment.
+- **Separation from LF-27:** this is the training-safety requirement (adjust targets and warn in heat and humidity). It must work from conditions the app already has or the athlete enters (activity weather from Garmin, a manual temperature) and must not depend on a live forecast. A forecast provider (LF-27) is a separate, optional input with its own authorization.
 - **Target milestone:** M2.
 - **Acceptance evidence:** fixtures at reviewed temperature and dew point bands; adjustment shown with its reason.
 - **Owner decision:** Pending.
@@ -496,7 +504,7 @@ ends with **Owner decision: Pending**.
 - **Existing limitations:** an extra external provider.
 - **V8 coverage:** Absent.
 - **Proposed disposition:** REDESIGN.
-- **Rationale:** clear daily value, and it feeds LF-12. It is a new network integration, so it needs R2-style authorization and a V8 amendment; the web and briefing would show it (M4).
+- **Rationale:** clear daily value. It is a separate capability from LF-12: LF-12 is the safety rule, this is a live external data source that can feed it. It is a new network integration, so it needs R2-style authorization and a V8 amendment; the web and briefing would show it (M4).
 - **Target milestone:** M4 (fake provider) / R2 (live).
 - **Acceptance evidence:** fixture forecasts produce the reviewed advice; offline or failed forecast shows "no forecast", never a default.
 - **Owner decision:** Pending.
@@ -616,13 +624,13 @@ ends with **Owner decision: Pending**.
 ### LF-36 Garmin workout creation and scheduling
 - **Original implementation:** none. The legacy Garmin integration is read-only; no workout upload or scheduling call exists in `garmin_sync.py`.
 - **Original evidence:** absence verified by search.
-- **Current maturity:** Absent in legacy (new capability in runspector: `planning.py`, `plan.py`, `write_guard.py`).
+- **Current maturity:** Not a legacy feature. Legacy TITAN never wrote to Garmin. Scheduling is a V8-native capability of the new base (`planning.py`, `plan.py`, `write_guard.py`).
 - **User benefit:** the session appears on the watch.
 - **Scientific dependencies:** targets come from LF-11.
 - **Existing limitations:** real adapter cannot cancel (D1); placement just in time (ADR 0001).
 - **V8 coverage:** Explicit (V08, V12).
-- **Proposed disposition:** CARRY FORWARD.
-- **Rationale:** listed for completeness; nothing to carry from legacy, the requirement is already in V8.
+- **Proposed disposition:** N/A (not a legacy feature; not counted in the totals).
+- **Rationale:** listed only because the directive's checklist names it. Nothing is carried forward from legacy; the requirement already exists in V8 (V08, V12) and is governed there, including the D1 cancellation limit.
 - **Target milestone:** M2 (fake) / R2 (live, separately authorized).
 - **Acceptance evidence:** V08 and V12 acceptance.
 - **Owner decision:** Pending.
@@ -847,6 +855,7 @@ ends with **Owner decision: Pending**.
 - **V8 coverage:** Absent (V14 needs unattended operation, not this stack).
 - **Proposed disposition:** EXPLICITLY EXCLUDE.
 - **Rationale:** the new app is one local process; deployment for V14 will be designed in M5 and R3 and approved then. No production deployment is authorized now.
+- **What is not excluded:** only this Docker/PostgreSQL stack. The requirements for deployment, unattended operation, restart and downtime recovery (V14), backup and restore (V13, LF-43), monitoring (LF-48) and operational reliability in R3 all stay in force.
 - **Target milestone:** —
 - **Acceptance evidence:** Owner approval of the exclusion, recorded.
 - **Owner decision:** Pending.
