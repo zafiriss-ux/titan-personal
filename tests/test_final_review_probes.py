@@ -774,3 +774,150 @@ def test_final_unknown_enum_id_beside_a_known_key_is_refused(store, today, where
     undo = owner_undo(store, fake, pid, today=today)
     assert (undo.get("error") or "").startswith("undo refused"), undo
     assert _on_day(fake, day) == [new]
+
+
+# ── round 3 (HEAD c9b6852): G1 re-verified at every enum use ────────────────
+
+_Z = {"z4_low": 156, "z5_low": 176, "lthr_bpm": 168, "lt_pace_s_per_km": 285}
+_Z_HR = {k: v for k, v in _Z.items() if k != "lt_pace_s_per_km"}
+
+
+def _spec_and_dto(kind, zones, size):
+    from runspector import planning
+    spec = planning.build_session(kind, zones=zones, **size)
+    return spec, json.loads(json.dumps(garmin.to_running_workout(spec).to_dict()))
+
+
+_ALL_SPECS = [pytest.param(k, z, s, id=f"{k}-{zn}-{sn}")
+              for k in ("easy", "long", "threshold", "vo2max", "steady")
+              for zn, z in (("pace", _Z), ("hr", _Z_HR), ("none", None))
+              for sn, s in (("10k", {"distance_km": 10}), ("45m", {"duration_min": 45}),
+                            ("20k", {"distance_km": 20}))]
+
+
+@pytest.mark.parametrize("kind,zones,size", _ALL_SPECS)
+def test_r3_verify_accepts_every_dto_the_app_uploads(kind, zones, size):
+    try:
+        spec, dto = _spec_and_dto(kind, zones, size)
+    except ValueError as exc:   # a size the planner refuses for this kind
+        pytest.skip(f"planner refuses: {exc}")
+    assert garmin.verify(spec, dto) == []
+    assert garmin.content_digest(dto)
+
+
+def test_r3_the_upload_matrix_covers_repeats_and_both_targets():
+    seen = set()
+    for p in _ALL_SPECS:
+        try:
+            _spec, dto = _spec_and_dto(*p.values)
+        except ValueError:
+            continue
+        for st in dto["workoutSegments"][0]["workoutSteps"]:
+            if st.get("workoutSteps"):
+                seen.add("repeat")
+            for s in st.get("workoutSteps") or [st]:
+                seen.add((s.get("targetType") or {}).get("workoutTargetTypeKey"))
+    assert {"repeat", "pace.zone", "heart.rate.zone", "no.target"} <= seen, seen
+
+
+def _locations(dto):
+    """(name, enum dict, id field, key field) for every enum verify reads."""
+    seg = dto["workoutSegments"][0]
+    out = [("top-sport", dto["sportType"], "sportTypeId", "sportTypeKey"),
+           ("seg-sport", seg["sportType"], "sportTypeId", "sportTypeKey")]
+    flat = []
+    for st in seg["workoutSteps"]:
+        if st.get("workoutSteps"):
+            out.append(("repeat-type", st["stepType"], "stepTypeId", "stepTypeKey"))
+            out.append(("repeat-end", st["endCondition"], "conditionTypeId", "conditionTypeKey"))
+            flat += st["workoutSteps"]
+        else:
+            flat.append(st)
+    s = flat[0]
+    out.append(("step-type", s["stepType"], "stepTypeId", "stepTypeKey"))
+    out.append(("step-end", s["endCondition"], "conditionTypeId", "conditionTypeKey"))
+    tgt = next(x for x in flat if (x.get("targetType") or {}).get("workoutTargetTypeKey")
+               not in (None, "no.target"))
+    out.append(("target", tgt["targetType"], "workoutTargetTypeId", "workoutTargetTypeKey"))
+    out.append(("no-target", next(x for x in flat if x["targetType"]["workoutTargetTypeKey"]
+                                  == "no.target")["targetType"],
+                "workoutTargetTypeId", "workoutTargetTypeKey"))
+    return out
+
+
+_LOC_NAMES = ["top-sport", "seg-sport", "repeat-type", "repeat-end", "step-type", "step-end",
+              "target", "no-target"]
+
+
+def _mutated(loc, how):
+    spec, dto = _spec_and_dto("vo2max", _Z, {"distance_km": 10})
+    (name, d, idf, keyf), = [x for x in _locations(dto) if x[0] == loc]
+    orig = d[idf]
+    if how == "unknown-id":
+        d[idf] = 99
+    elif how == "bool-id":
+        d[idf] = True
+    elif how == "str-id":
+        d[idf] = str(orig)
+    elif how == "float-id":
+        d[idf] = float(orig)
+    elif how == "neg-id":
+        d[idf] = -orig
+    elif how == "id-only":
+        d.pop(keyf)
+    elif how == "key-only":
+        d.pop(idf)
+    elif how == "key-upper":
+        d[keyf] = d[keyf].upper()
+    return spec, dto
+
+
+@pytest.mark.parametrize("loc", _LOC_NAMES)
+@pytest.mark.parametrize("how", ["unknown-id", "bool-id", "str-id", "float-id", "neg-id"])
+def test_r3_invalid_enum_id_refused_everywhere(loc, how):
+    spec, dto = _mutated(loc, how)
+    assert garmin.verify(spec, dto), f"{loc}/{how} accepted"
+
+
+@pytest.mark.parametrize("loc", _LOC_NAMES)
+@pytest.mark.parametrize("how", ["id-only", "key-only", "key-upper"])
+def test_r3_id_only_and_key_only_still_accepted(loc, how):
+    spec, dto = _mutated(loc, how)
+    assert garmin.verify(spec, dto) == [], f"{loc}/{how} refused"
+
+
+def test_r3_bool_false_id_and_zero_id_refused():
+    for v in (False, 0):
+        spec, dto = _mutated("step-type", None)
+        dto["workoutSegments"][0]["workoutSteps"][0]["stepType"]["stepTypeId"] = v
+        assert garmin.verify(spec, dto), v
+
+
+@pytest.mark.parametrize("kind,size", [("easy", {"duration_min": 30}),
+                                       ("vo2max", {"distance_km": 10}),
+                                       ("threshold", {"duration_min": 45}),
+                                       ("steady", {"duration_min": 50}),
+                                       ("long", {"distance_km": 18})])
+def test_r3_apply_and_undo_with_zones_end_to_end(store, today, kind, size):
+    """Apply path with real targets (zones seeded as in test_tools): uploaded,
+    verified, scheduled; a swap of it is undone and the same workout is put
+    back through the conditional schedule."""
+    from conftest import make_activity, make_day
+    from test_tools import DETAIL
+    seed_current_evidence(store, today)
+    store.upsert_activity(make_activity(9_000_000_001, today - timedelta(days=8)))
+    store.update_activity_detail(9_000_000_001, {**DETAIL, "splits": [], "unknown": set()})
+    d = today - timedelta(days=5)
+    store.upsert_daily(make_day(d))
+    store.upsert_lactate_history([{"day": d, "lthr_bpm": 168, "lt_speed_mps": 3.5}])
+    day = today + timedelta(days=3)
+    fake = _Probe()
+    p = plan.propose(store, kind, day=day, today=today, **size)
+    out = owner_apply(store, fake, p["id"], today=today)
+    it = out["items"][0]
+    assert out["status"] == "applied" and it["schedule_id"] and it["verified"] is True, out
+    swap = plan.propose(store, "easy", duration_min=30, day=day, today=today,
+                        replaces=[it["schedule_id"]])
+    assert owner_apply(store, fake, swap["id"], today=today)["status"] == "applied"
+    undo = owner_undo(store, fake, swap["id"], today=today)
+    assert undo["status"] == "undone" and _on_day(fake, day) == [it["workout_id"]], undo
