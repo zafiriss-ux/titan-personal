@@ -419,19 +419,35 @@ def effect(operation, evidence=None):
                           ((evidence or {}).get('workout_id'),))
 
 def uncertain_effects(store, proposal_id):
-    """Read-only: the effects of this proposal whose outcome was never
-    confirmed (`writer_events.outcome='unknown'`), as (operation, evidence).
-    Nothing is resolved or retried here (R1-01A audit P1-01)."""
+    """Read-only: the calendar effects of this proposal whose outcome was never
+    confirmed (`writer_events.outcome='unknown'`), as (action, operation, evidence).
+    Nothing is resolved or retried here (R1-01A audit P1-01).
+
+    Two rules, and no other (R1-01A review D):
+    - `device_push_request` is left out: a push changes no calendar entry.
+    - an unknown `unschedule` is superseded by a LATER confirmed `unschedule`
+      of the same schedule id - that entry is confirmed off.
+    Every other unknown event stays uncertain until an operator reconciles it
+    against Garmin (`recovery_status`); the app never decides it."""
     with store._conn() as c:
         if not c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='writer_events'").fetchone():
             return []
-        rows=list(c.execute("SELECT operation,evidence FROM writer_events WHERE proposal=? AND outcome='unknown' ORDER BY seq",
+        rows=list(c.execute("SELECT seq,action,operation,outcome,evidence FROM writer_events WHERE proposal=? ORDER BY seq",
                             (proposal_id,)))
-    out=[]
-    for r in rows:
+    def load(r):
         try:ev=json.loads(r['evidence'] or '{}')
         except ValueError:ev={}
-        out.append((r['operation'],ev if isinstance(ev,dict) else {}))
+        return ev if isinstance(ev,dict) else {}
+    off={}  # schedule id -> seq of its last confirmed cancellation
+    for r in rows:
+        if r['operation']=='unschedule' and r['outcome']=='confirmed':
+            off[load(r).get('schedule_id')]=r['seq']
+    out=[]
+    for r in rows:
+        if r['outcome']!='unknown' or r['operation']=='device_push_request':continue
+        ev=load(r)
+        if r['operation']=='unschedule' and off.get(ev.get('schedule_id'),-1)>r['seq']:continue
+        out.append((r['action'],r['operation'],ev))
     return out
 
 def removable(store, schedule_id, workout_id):

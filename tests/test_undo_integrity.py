@@ -22,8 +22,10 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
-from conftest import FakeGarmin, owner_apply, owner_undo, seed_current_evidence
-from runspector import plan, snapshot, tools, write_guard
+import pytest
+
+from conftest import FakeGarmin, owner_apply, owner_click, owner_undo, seed_current_evidence
+from runspector import garmin, plan, snapshot, tools, write_guard
 from runspector.web import server
 
 
@@ -436,7 +438,8 @@ def test_p1_03_restore_after_a_failed_then_confirmed_cancellation(store, today):
     """The first undo cannot take the new session off: nothing is put back.
     The second can: the old session goes back and the new one is gone. The
     first attempt's cancellation has no confirmed outcome in the writer log,
-    so the undo still says so and is not closed (P1-01)."""
+    but the LATER confirmed cancellation of the same calendar id supersedes
+    it (R1-01A review D), so the second undo is complete and closed."""
     seed_current_evidence(store, today)
     day = today + timedelta(days=2)
     fake = _CancelCanFail()
@@ -450,8 +453,17 @@ def test_p1_03_restore_after_a_failed_then_confirmed_cancellation(store, today):
     second = owner_undo(store, fake, swap["id"], today=today)
     assert _on_day(fake, day) == [old_wid], second
     assert [r["workout_id"] for r in second["restored"]] == [old_wid]
-    assert second["undone"] == 1 and second["status"] == "applied", second
-    assert second["uncertain_days"] == [day.isoformat()]
+    first_unknown = [e for e in _writer_events(store, swap["id"])
+                     if e["operation"] == "unschedule" and e["outcome"] == "unknown"]
+    later_ok = [e for e in _writer_events(store, swap["id"])
+                if e["operation"] == "unschedule" and e["outcome"] == "confirmed"
+                and e["seq"] > first_unknown[0]["seq"]]
+    assert len(first_unknown) == 1 and len(later_ok) == 1, _writer_events(store, swap["id"])
+    assert json.loads(first_unknown[0]["evidence"])["schedule_id"] == \
+        json.loads(later_ok[0]["evidence"])["schedule_id"]
+    assert second["undone"] == 1 and second["status"] == "undone", second
+    assert not second.get("uncertain_days"), second
+    assert plan.read(swap["id"], store)["status"] == "undone"
 
 
 # ── P2-04, more ──────────────────────────────────────────────────────────────
@@ -464,7 +476,6 @@ class _RefusesUpload(FakeGarmin):
 def test_p2_04_can_undo_is_the_adapter_capability_in_every_state(store, today, monkeypatch):
     import garminconnect
 
-    from runspector import garmin
     seed_current_evidence(store, today)
     day = today + timedelta(days=2)
 
@@ -498,3 +509,341 @@ def test_p2_04_can_undo_is_the_adapter_capability_in_every_state(store, today, m
     assert undo["status"] == "undone" and _on_day(fake, day) == [], undo
     assert views(p["id"]) == (True, False), "undone"
     assert server._proposal_view(plan.read(p["id"], store))["status"] == "undone"
+
+
+# ── Review round 2 (adversarial review of 0a32d72 / b80daf2) ────────────────
+
+class _Flaky(FakeGarmin):
+    """`lose_schedule`: filed, the answer lost. `crash_schedule`: filed, then
+    the process dies. `refuse_cancel`: refused. `lose_cancel`: removed, the
+    answer lost. `push_fails`: the watch push refused."""
+
+    def schedule_workout(self, workout_id, date_str):
+        res = super().schedule_workout(workout_id, date_str)
+        if self.data.get("crash_schedule"):
+            raise _Crash()
+        if self.data.get("lose_schedule"):
+            raise TimeoutError("read timed out")
+        return res
+
+    def unschedule_workout(self, scheduled_workout_id):
+        if self.data.get("refuse_cancel"):
+            raise ConnectionRefusedError("garmin refused")
+        super().unschedule_workout(scheduled_workout_id)
+        if self.data.get("lose_cancel"):
+            raise TimeoutError("read timed out")
+
+    def push_workout_to_device(self, workout_id=None, device_id=None):
+        if self.data.get("push_fails"):
+            raise ConnectionRefusedError("watch is off")
+        return super().push_workout_to_device(workout_id, device_id)
+
+
+class _Crash(BaseException):
+    """The process dies here (kill -9 stand-in)."""
+
+
+def _applied_swap(store, today, fake, day):
+    old_wid, swap = _plain_swap(store, today, fake, day)
+    out = owner_apply(store, fake, swap["id"], today=today)
+    assert out["status"] == "applied", out
+    new_wid = out["items"][0]["workout_id"]
+    assert _on_day(fake, day) == [new_wid]
+    return old_wid, swap["id"], new_wid
+
+
+def _web_app(store):
+    a = server.App.__new__(server.App)
+    a.store, a.demo, a.token = store, False, "test-owner-session"
+    return a
+
+
+def test_review_a_no_reapply_beside_an_uncertain_put_back(store, today):
+    """The undo's put-back of the old session lost its answer (it IS back).
+    Neither the card's count nor apply places the replacement again."""
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky()
+    old_wid, pid, new_wid = _applied_swap(store, today, fake, day)
+    fake.data["lose_schedule"] = True
+    undo = owner_undo(store, fake, pid, today=today)
+    fake.data["lose_schedule"] = False
+    assert undo["status"] == "applied" and _on_day(fake, day) == [old_wid], undo
+    after = plan.read(pid, store)
+    assert after["replaces"][0]["restored"] == "unknown"
+    assert plan.pending_of(after, today) == 0
+    assert server._proposal_view(after)["pending"] == 0
+    events = _writer_events(store, pid)
+    out = owner_apply(store, fake, pid, today=today)
+    assert "nothing was written" in out.get("error", "") and day.isoformat() in out["error"], out
+    assert "Garmin Connect" in out["error"]
+    assert _on_day(fake, day) == [old_wid], "the replacement was not placed again"
+    assert _writer_events(store, pid) == events, "no effect attempted"
+
+
+def test_review_b_a_put_back_cut_off_by_a_crash_is_never_sent_again(store, today):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky()
+    old_wid, pid, _new = _applied_swap(store, today, fake, day)
+    fake.data["crash_schedule"] = True
+    with pytest.raises(_Crash):
+        owner_undo(store, fake, pid, today=today)
+    fake.data["crash_schedule"] = False
+    assert _on_day(fake, day) == [old_wid], "precondition: put back before the crash"
+    assert _claim_states(store, pid).get(plan.RESTORE_CLAIM_INDEX) == "sending"
+    # Long after: the reaper (every apply runs it) frees only 'in_flight'; a
+    # stale 'sending' becomes 'unknown', never free.
+    with store._conn() as c:
+        c.execute("UPDATE proposal_items SET claimed_at='2000-01-01T00:00:00+00:00'")
+    store.reap_stale_claims()
+    assert _claim_states(store, pid).get(plan.RESTORE_CLAIM_INDEX) == "unknown"
+    again = owner_undo(store, fake, pid, today=today)
+    assert _on_day(fake, day).count(old_wid) == 1, again
+    assert again.get("status") != "undone" and day.isoformat() in (again.get("uncertain_days")
+                                                                   or []), again
+    assert not [e for e in _writer_events(store, pid) if e["action"] == "undo"
+                and e["operation"] == "schedule" and e["outcome"] == "confirmed"]
+
+
+def test_review_b_a_put_back_with_a_lost_answer_keeps_its_claim_unknown(store, today):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky()
+    old_wid, pid, _new = _applied_swap(store, today, fake, day)
+    fake.data["lose_schedule"] = True
+    owner_undo(store, fake, pid, today=today)
+    fake.data["lose_schedule"] = False
+    assert _claim_states(store, pid).get(plan.RESTORE_CLAIM_INDEX) == "unknown"
+    store.reap_stale_claims(minutes=0)
+    assert _claim_states(store, pid).get(plan.RESTORE_CLAIM_INDEX) == "unknown"
+    assert _on_day(fake, day) == [old_wid]
+
+
+def test_review_b_a_clean_put_back_leaves_no_claim_behind(store, today):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = FakeGarmin()
+    old_wid, pid, _new = _applied_swap(store, today, fake, day)
+    undo = owner_undo(store, fake, pid, today=today)
+    assert undo["status"] == "undone" and _on_day(fake, day) == [old_wid], undo
+    assert plan.RESTORE_CLAIM_INDEX not in _claim_states(store, pid)
+
+
+def _lost_second_of(store, today, n, *, push_fails=False):
+    seed_current_evidence(store, today)
+    days = [today + timedelta(days=k) for k in range(1, n + 1)]
+    p = plan.propose_change(store, [{"action": "add", "day": d.isoformat(), "kind": "easy",
+                                     "minutes": 30 + 5 * k} for k, d in enumerate(days)],
+                            today=today)
+    fake = _LosesSecondScheduleAnswer(push_fails=push_fails)
+    if push_fails:
+        fake.push_workout_to_device = lambda *a, **k: (_ for _ in ()).throw(
+            ConnectionRefusedError("watch is off"))
+    owner_apply(store, fake, p["id"], today=today)
+    return p["id"], days, fake
+
+
+def test_review_c_web_undo_names_the_uncertain_day_and_is_not_complete(store, today, monkeypatch):
+    pid, days, fake = _lost_second_of(store, today, 3)
+    lost = _on_day(fake, days[1])
+    monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    app = _web_app(store)
+    first, code = owner_click(app, "undo", {"proposal_id": pid})
+    assert code == 200 and first["complete"] is False, first
+    assert first["proposal"]["uncertain_days"] == [days[1].isoformat()], first
+    assert "NOT complete" in first["result"]
+    second, code = owner_click(app, "undo", {"proposal_id": pid})
+    text = json.dumps(second)
+    assert days[1].isoformat() in text, second
+    assert "nothing of this proposal is on the calendar\"" not in text, second
+    assert _on_day(fake, days[1]) == lost and _on_day(fake, days[0]) == []
+    assert plan.read(pid, store)["status"] == "applied"
+
+
+def test_review_c_web_undo_complete_is_ok_and_complete(store, today, monkeypatch):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = FakeGarmin()
+    p = plan.propose(store, "easy", duration_min=30, day=day, today=today)
+    owner_apply(store, fake, p["id"], today=today)
+    monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    out, code = owner_click(_web_app(store), "undo", {"proposal_id": p["id"]})
+    assert code == 200 and out["ok"] is True and out["complete"] is True, out
+    assert out["proposal"]["uncertain_days"] == [] and _on_day(fake, day) == []
+
+
+def test_review_d_a_failed_watch_push_is_no_uncertain_day(store, today):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky(push_fails=True)
+    p = plan.propose(store, "easy", duration_min=30, day=day, today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
+    assert out["items"][0]["pushed"] is False
+    assert [e["outcome"] for e in _writer_events(store, p["id"])
+            if e["operation"] == "device_push_request"] == ["unknown"]
+    undo = owner_undo(store, fake, p["id"], today=today)
+    assert undo["status"] == "undone" and not undo.get("uncertain_days"), undo
+    assert _on_day(fake, day) == []
+
+
+def test_review_d_a_lost_cancellation_answer_stays_uncertain(store, today):
+    """An unknown unschedule with no LATER confirmed one of the same id stays
+    uncertain: never resolved by the app (only a confirmed cancellation
+    supersedes it)."""
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky()
+    _old, pid, _new = _applied_swap(store, today, fake, day)
+    fake.data["lose_cancel"] = True
+    first = owner_undo(store, fake, pid, today=today)
+    fake.data["lose_cancel"] = False
+    assert _on_day(fake, day) == [] and day.isoformat() in first["uncertain_days"], first
+    second = owner_undo(store, fake, pid, today=today)
+    assert _on_day(fake, day) == [] and second.get("status") != "undone", second
+    assert day.isoformat() in (second.get("uncertain_days") or []), second
+    text = plan.describe_undo(second)
+    assert "stays on the calendar" not in text and "as far as this app can confirm" in text, text
+
+
+def test_review_e_a_refused_put_back_says_a_new_approval_is_needed(store, today, monkeypatch):
+    seed_current_evidence(store, today)
+    fake = FakeGarmin()
+    hard = plan.propose(store, "threshold", duration_min=45, day=today, today=today)
+    out = owner_apply(store, fake, hard["id"], today=today)
+    hard_wid, hard_sid = out["items"][0]["workout_id"], out["items"][0]["schedule_id"]
+    easy = plan.propose(store, "easy", duration_min=30, day=today, today=today, replaces=[hard_sid])
+    owner_apply(store, fake, easy["id"], today=today)
+    real = garmin.unschedule
+
+    def unschedule_then_sore(client, sid):
+        real(client, sid)
+        tools.check_in(store, "sore")
+
+    monkeypatch.setattr(garmin, "unschedule", unschedule_then_sore)
+    undo = owner_undo(store, fake, easy["id"], today=today)
+    assert hard_wid not in _on_day(fake, today) and undo["status"] != "undone", undo
+    assert not any("again to retry" in w for w in undo["warnings"]), undo["warnings"]
+    assert any("new approval" in w and "Garmin Connect" in w for w in undo["warnings"])
+    assert _claim_states(store, easy["id"]).get(plan.RESTORE_CLAIM_INDEX) is None, \
+        "refused before any request: nothing uncertain, the claim goes back"
+
+
+def test_review_j_the_card_and_strip_keep_an_incomplete_undo_in_view(store, today):
+    pid, days, fake = _lost_second_of(store, today, 2)
+    undo = owner_undo(store, fake, pid, today=today)
+    assert undo["status"] == "applied" and _on_day(fake, days[0]) == [], undo
+    view = server._proposal_view(plan.read(pid, store))
+    assert view["uncertain_days"] == [days[1].isoformat()], view
+    assert view["pending"] == 1, "the day taken off may go on again; the uncertain one not"
+    assert pid in [p["id"] for p in plan.changes_on_calendar(store)]
+    # ...and closed once complete: no uncertain day, nothing in the strip.
+    p2 = plan.propose_change(store, [{"action": "add", "day": (today + timedelta(days=5)).isoformat(),
+                                      "kind": "easy", "minutes": 30}], today=today)
+    clean = FakeGarmin()
+    owner_apply(store, clean, p2["id"], today=today)
+    assert owner_undo(store, clean, p2["id"], today=today)["status"] == "undone"
+    assert "uncertain_days" not in plan.read(p2["id"], store)
+    assert p2["id"] not in [p["id"] for p in plan.changes_on_calendar(store)]
+
+
+# ── Review round 3: any unresolved put-back holds the replacement back ──────
+
+class _LosesNthSchedule(FakeGarmin):
+    """From `arm` on, the n-th schedule request is filed and its answer lost."""
+
+    def schedule_workout(self, workout_id, date_str):
+        res = super().schedule_workout(workout_id, date_str)
+        if self.data.get("arm") is not None:
+            self.data["seen"] = self.data.get("seen", 0) + 1
+            if self.data["seen"] == self.data["arm"]:
+                raise TimeoutError("read timed out")
+        return res
+
+
+def test_review_o_crash_before_the_file_is_saved_still_holds_the_replacement(store, today):
+    """The put-back was sent and the process died before the proposal file was
+    saved: the file says nothing; the restore claim and the writer log do."""
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Flaky()
+    old_wid, pid, new_wid = _applied_swap(store, today, fake, day)
+    fake.data["crash_schedule"] = True
+    with pytest.raises(_Crash):
+        owner_undo(store, fake, pid, today=today)
+    fake.data["crash_schedule"] = False
+    after = plan.read(pid, store)
+    assert after["replaces"][0].get("restored") is None, "the file never heard of it"
+    assert after.get("put_back_unresolved") is True
+    assert plan.pending_of(after, today) == 0
+    assert server._proposal_view(after)["pending"] == 0
+    events = _writer_events(store, pid)
+    out = owner_apply(store, fake, pid, today=today)
+    assert "nothing was written" in out.get("error", "") and "Garmin Connect" in out["error"], out
+    assert _on_day(fake, day) == [old_wid], "the replacement is not placed beside it"
+    assert _writer_events(store, pid) == events, "no effect attempted"
+
+
+def test_review_p_cross_day_plain_swap_holds_the_replacement(store, today):
+    seed_current_evidence(store, today)
+    d1, d2 = today + timedelta(days=2), today + timedelta(days=3)
+    fake = _Flaky()
+    old = plan.propose(store, "easy", duration_min=40, day=d1, today=today)
+    out = owner_apply(store, fake, old["id"], today=today)
+    old_wid, old_sid = out["items"][0]["workout_id"], out["items"][0]["schedule_id"]
+    swap = plan.propose(store, "easy", duration_min=30, day=d2, today=today, replaces=[old_sid])
+    assert swap["replaces"][0].get("for_item") is None
+    out = owner_apply(store, fake, swap["id"], today=today)
+    assert _on_day(fake, d1) == [] and _on_day(fake, d2) == [out["items"][0]["workout_id"]]
+    fake.data["lose_schedule"] = True
+    undo = owner_undo(store, fake, swap["id"], today=today)
+    fake.data["lose_schedule"] = False
+    assert undo["status"] == "applied" and _on_day(fake, d1) == [old_wid], undo
+    after = plan.read(swap["id"], store)
+    assert plan.pending_of(after, today) == 0
+    again = owner_apply(store, fake, swap["id"], today=today)
+    assert "nothing was written" in again.get("error", "") and d1.isoformat() in again["error"]
+    assert _on_day(fake, d1) == [old_wid] and _on_day(fake, d2) == [], again
+
+
+def test_review_an_unknown_put_back_claim_is_not_released_by_a_re_removal(store, today):
+    """A change takes X and Y off; Garmin refuses Y (nothing happened, retry
+    allowed). The undo puts X back and loses the answer (restore claim
+    'unknown'). Applying again takes Y off - which used to release the
+    restore claim whatever its state. It stays 'unknown', and the next undo
+    sends no put-back while one is unresolved."""
+    seed_current_evidence(store, today)
+    d1, d2 = today + timedelta(days=2), today + timedelta(days=3)
+    fake = _LosesNthSchedule()
+    placed = {}
+    for d in (d1, d2):
+        o = plan.propose(store, "easy", duration_min=40, day=d, today=today)
+        out = owner_apply(store, fake, o["id"], today=today)
+        placed[d] = (out["items"][0]["workout_id"], out["items"][0]["schedule_id"])
+    p = plan.propose_change(store, [{"schedule_id": placed[d1][1], "action": "remove"},
+                                    {"schedule_id": placed[d2][1], "action": "remove"}],
+                            today=today)
+    refuse = _RefusesOneCancel(**fake.data)
+    refuse.data["refuse"] = {placed[d2][1]}
+    out = owner_apply(store, refuse, p["id"], today=today)
+    assert _on_day(refuse, d1) == [] and _on_day(refuse, d2) == [placed[d2][0]], out
+    lossy = _LosesNthSchedule(**refuse.data)
+    lossy.data.update(arm=1, seen=0)
+    undo = owner_undo(store, lossy, p["id"], today=today)
+    lossy.data["arm"] = None
+    assert _on_day(lossy, d1) == [placed[d1][0]], undo                # it IS back
+    assert _claim_states(store, p["id"]).get(plan.RESTORE_CLAIM_INDEX) == "unknown"
+
+    again = owner_apply(store, lossy, p["id"], today=today)
+    assert _on_day(lossy, d2) == [], again                            # Y came off now
+    assert _claim_states(store, p["id"]).get(plan.RESTORE_CLAIM_INDEX) == "unknown", \
+        "the unresolved put-back claim is not released by the re-removal"
+
+    before = [e for e in _writer_events(store, p["id"]) if e["action"] == "undo"
+              and e["operation"] == "schedule"]
+    last = owner_undo(store, lossy, p["id"], today=today)
+    after = [e for e in _writer_events(store, p["id"]) if e["action"] == "undo"
+             and e["operation"] == "schedule"]
+    assert after == before, ("no put-back is sent while one is unresolved", last)
+    assert _on_day(lossy, d1) == [placed[d1][0]] and _on_day(lossy, d2) == []
+    assert last.get("status") != "undone"

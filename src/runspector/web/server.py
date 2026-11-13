@@ -163,6 +163,9 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
                                f"yourself.")
     if view["status"] == "undone":
         view["undone_at"] = str(p.get("undone_at") or "")
+    # R1-01A review J: the days that may still hold a session of it, apart
+    # from the (first five) warnings, so the card always says so.
+    view["uncertain_days"] = [str(d)[:40] for d in (p.get("uncertain_days") or [])][:14]
     if p.get("change") is True:
         # The athlete's own change: the coach's word on it, kept apart from
         # the steps so the page can put it next to the button.
@@ -444,8 +447,12 @@ class App:
             return {"error": "unknown or expired proposal"}, 404
         # What it placed, or what it took off - a change that only took a
         # session off has nothing placed and is undone all the same.
+        # R1-01A review C: and a day that may still hold a session of it
+        # (`uncertain_days`, from the reconciled read) is not "nothing" -
+        # plan.undo names that day instead.
         if not any(it.get("schedule_id") for it in current["items"]) and not any(
-                r.get("removed") and not r.get("restored") for r in current.get("replaces") or []):
+                r.get("removed") and not r.get("restored") for r in current.get("replaces") or []) \
+                and not current.get("uncertain_days"):
             return {"error": "nothing of this proposal is on the calendar"}, 409
         try:
             client = garmin.login()
@@ -457,11 +464,19 @@ class App:
             return {'error':result['error'],'proposal':result},409
         # Put back counts as undone: a change that only took a session off
         # has nothing to take off again (review).
+        # R1-01A review C2: `ok` still means "something was taken off or put
+        # back"; `complete` (only for a closed, "undone" proposal) is what the
+        # page honours before it drops the change, and `uncertain_days` names
+        # the days that may still hold a session of it.
+        complete = result.get("status") == "undone"
+        uncertain = list(result.get("uncertain_days") or [])
         return {"ok": bool(result.get("undone") or result.get("restored")),
+                "complete": complete,
                 "undone": result.get("undone", 0),
                 "result": plan.describe_undo(result),
-                "proposal": {k: result.get(k) for k in ("id", "day", "days", "status",
-                                                        "warnings")}}, 200
+                "proposal": {**{k: result.get(k) for k in ("id", "day", "days", "status",
+                                                           "warnings")},
+                             "uncertain_days": uncertain}}, 200
 
     def worker_health(self) -> dict:
         """`{ok, reason}` for the Coach tab. A stalled or sick runner is the one

@@ -524,7 +524,12 @@ export function renderProposal(p, opts = {}) {
   const applied = p.status === "applied" && pending === 0 && !retryOff;
   const partial = p.status === "applied" && (pending > 0 || retryOff > 0);
   const can = opts.canApply !== false;
-  const warn = (p.warnings || []).map(w => `<div class="note proposal-warn">! ${esc(w)}</div>`).join("");
+  // R1-01A review J: said on its own line, never lost among the warnings.
+  const unsure = (Array.isArray(p.uncertain_days) ? p.uncertain_days : []).filter(Boolean);
+  const warn = (unsure.length
+    ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unsure.join(", "))}
+        may still hold a session - check Garmin Connect.</div>` : "")
+    + (p.warnings || []).map(w => `<div class="note proposal-warn">! ${esc(w)}</div>`).join("");
   const ids = Array.isArray(p.workouts) ? p.workouts : [];
   const week = Number(p.days) > 1;
   // The athlete's own change to the week (roadmap 19): the coach's word on it
@@ -615,8 +620,12 @@ async function undoProposal(id, btn) {
   try {
     const a = await approveNative(id, "undo");
     const r = await apiPost("/api/plan/undo", { proposal_id: id, authorization: a.authorization }, APPLY_TIMEOUT_MS);
-    toast(String(r?.result || "Taken off the calendar."), { ms: 8000 });
-    context.onProposal?.(id, { undone: true });
+    // R1-01A review C2: only a complete undo closes the change; an
+    // incomplete one stays with what it says may still be on the calendar.
+    const complete = r?.complete === true;
+    toast(String(r?.result || "Taken off the calendar."), complete ? { ms: 8000 }
+          : { warn: true, ms: 12000 });
+    context.onProposal?.(id, complete ? { undone: true } : (r?.proposal || {}));
   } catch (e) {
     if (/timed out|timeout/i.test(String(e.message || ""))) {
       toast("Still talking to Garmin - refresh in a moment to see what changed.",

@@ -243,6 +243,27 @@ test("renderProposal: the button that writes says what changes and that it can b
   assert.match(done, /data-undo="p-20260921-090000-ab12"/, "applied offers the cancellation");
 });
 
+test("renderProposal: an incomplete undo says which day may still hold a session (review J)", async () => {
+  // R1-01A review J: `uncertain_days` is its own line, before the warnings,
+  // so five apply warnings can never push it off the card.
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const p = { id: "p-20260921-090000-ab12", status: "applied", days: 4, pending: 3,
+              day: "2026-09-21", preview: "…", workouts: [900002],
+              uncertain_days: ["2026-09-22"],
+              warnings: ["w1", "w2", "w3", "w4", "w5"] };
+  const html = flat(renderProposal(p, {}));
+  assert.match(html, /Not complete: 2026-09-22 may still hold a session - check Garmin Connect/);
+  assert.ok(html.indexOf("Not complete") < html.indexOf("w1"), "said before the warnings");
+  assert.match(html, /Put the remaining 3 on watch/, "only the confirmed-free days are offered");
+  const esc = flat(renderProposal({ ...p, uncertain_days: ["<b>x</b>"] }, {}));
+  assert.ok(esc.includes("&lt;b&gt;x") && !esc.includes("<b>x"), "escaped");
+  const none = flat(renderProposal({ ...p, uncertain_days: [] }, {}));
+  assert.doesNotMatch(none, /Not complete/);
+  const old = flat(renderProposal({ ...p, uncertain_days: undefined }, {}));
+  assert.doesNotMatch(old, /Not complete/, "a view without the field renders as before");
+});
+
 test("renderProposal: an adapter that cannot cancel safely promises no undo (P2-04)", async () => {
   // R1-01A P2-04: can_undo === false (the real pinned adapter) - before the
   // approval and after the apply there is no undo button and no promise of
