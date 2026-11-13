@@ -518,3 +518,259 @@ def test_probe_fixture_deleted_workout_is_not_conditionally_scheduled(store, tod
 
 def test_probe_fixture_account_library_is_per_test():
     assert ACCOUNT_LIBRARY == {}
+
+
+# ── final round (HEAD e17f96d): F1/F2/F3/F5 re-verified, nothing reopened ──
+
+_MAX = 2 ** 63 - 1
+
+
+@pytest.mark.parametrize("value,want", [
+    (_MAX, _MAX), (str(_MAX), _MAX), (2 ** 63, None), (str(2 ** 63), None),
+    ("0", None), ("007", None), ("00", None), ("1" + "0" * 19, None), (1, 1), ("1", 1)])
+def test_final_receipt_id_bounds_and_canonical_form(value, want):
+    assert write_guard.receipt_id(value) == want
+
+
+@pytest.mark.parametrize("sid,ok", [(_MAX, True), (str(_MAX), True), (2 ** 63, False),
+                                    ("007", False), ("0", False)],
+                         ids=["max-int", "max-str", "2**63", "007", "0"])
+def test_final_apply_schedule_id_at_the_bound(store, today, sid, ok):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+    fake = _Probe(sched_answer=({"workoutScheduleId": sid},))
+    p = plan.propose(store, "easy", duration_min=30, day=day, today=today)
+    out = owner_apply(store, fake, p["id"], today=today)   # never raises
+    after, bad = _consistent(store, p["id"])
+    assert not bad, bad
+    ev = [e for e in _events(store, p["id"]) if e["operation"] == "schedule"]
+    if ok:
+        assert out["items"][0]["schedule_id"] == _MAX, out
+        assert [(e["outcome"], e["evidence"]["provider_schedule_id"]) for e in ev] == \
+            [("confirmed", _MAX)]
+        assert {w["workout_id"]: w["schedule_id"] for w in store.own_workouts()}[
+            out["items"][0]["workout_id"]] == _MAX
+    else:
+        assert [e["outcome"] for e in ev] == ["unknown"], ev
+        assert out["items"][0].get("schedule_id") is None
+        assert day.isoformat() in after["uncertain_days"], after
+        assert _claims(store, p["id"]).get(plan.SCHEDULE_CLAIM_BASE) == "unknown"
+        n = _calls(fake, "schedule_workout")
+        owner_apply(store, fake, p["id"], today=today)
+        assert _calls(fake, "schedule_workout") == n, "no blind retry"
+        undo = owner_undo(store, fake, p["id"], today=today)
+        assert undo.get("status") != "undone" and day.isoformat() in undo["uncertain_days"]
+
+
+@pytest.mark.parametrize("wid,ok", [(_MAX, True), (2 ** 63, False), ("007", False)],
+                         ids=["max", "2**63", "007"])
+def test_final_upload_id_at_the_bound(store, today, wid, ok):
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+
+    class _Up(_Probe):
+        def upload_running_workout(self, workout):
+            dto = workout.to_dict()
+            self._lib()[_MAX] = {**dto, "workoutId": _MAX}
+            return {"workoutId": wid}
+
+    fake = _Up()
+    p = plan.propose(store, "easy", duration_min=30, day=day, today=today)
+    out = owner_apply(store, fake, p["id"], today=today)   # never raises
+    up = [e for e in _events(store, p["id"]) if e["operation"] == "upload"]
+    if ok:
+        assert up[0]["outcome"] == "confirmed" and out["items"][0]["workout_id"] == _MAX, out
+        assert out["items"][0]["schedule_id"], out
+    else:
+        assert [e["outcome"] for e in up] == ["unknown"], up
+        assert not out["items"][0].get("workout_id") and not store.own_workouts()
+        assert day.isoformat() in plan.read(p["id"], store)["uncertain_days"]
+        assert _claims(store, p["id"]) == {0: "unknown"}
+
+
+@pytest.mark.parametrize("sid,ok", [(_MAX, True), (2 ** 63, False), ("007", False)],
+                         ids=["max", "2**63", "007"])
+def test_final_restore_id_at_the_bound(store, today, sid, ok):
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    fake.data["cond_answer"] = ({"workoutScheduleId": sid},)
+    undo = owner_undo(store, fake, pid, today=today)   # never raises
+    ev = [e for e in _events(store, pid) if e["action"] == "undo" and e["operation"] == "schedule"]
+    after = plan.read(pid, Store(store.path))
+    if ok:
+        assert undo["status"] == "undone" and after["status"] == "undone", undo
+        assert [(e["outcome"], e["evidence"]["provider_schedule_id"]) for e in ev] == \
+            [("confirmed", _MAX)]
+        assert after["replaces"][0]["schedule_id"] == _MAX
+    else:
+        assert [e["outcome"] for e in ev] == ["unknown"], ev
+        assert after["status"] == "applied" and after["replaces"][0]["restored"] == "unknown"
+        assert _claims(store, pid).get(plan.RESTORE_CLAIM_INDEX) == "unknown"
+        assert day.isoformat() in after["uncertain_days"]
+
+
+_SPORTS = [
+    pytest.param({"sportTypeId": 2, "sportTypeKey": "cycling"}, id="cycling"),
+    pytest.param({"sportTypeKey": "cycling"}, id="key-only-cycling"),
+    pytest.param({"sportTypeId": 2}, id="id-only-2"),
+    pytest.param({"sportTypeId": 1, "sportTypeKey": "cycling"}, id="conflict-1-cycling"),
+    pytest.param({"sportTypeId": 2, "sportTypeKey": "running"}, id="conflict-2-running"),
+    pytest.param({}, id="empty-dict"),
+    pytest.param("running", id="bare-string"),
+    pytest.param({"sportTypeId": True, "sportTypeKey": ""}, id="bool-id"),
+]
+
+
+@pytest.mark.parametrize("sport", _SPORTS)
+def test_final_top_level_sport_changed_refuses_whole_undo(store, today, sport):
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    fake.data["library"][w1]["sportType"] = sport
+    ev, cal = _events(store, pid), copy.deepcopy(fake.data["schedule"])
+    undo = owner_undo(store, fake, pid, today=today)
+    assert (undo.get("error") or "").startswith("undo refused, nothing was changed"), undo
+    assert fake.data["schedule"] == cal and _on_day(fake, day) == [new]
+    assert _events(store, pid) == ev and _calls(fake, "conditional_unschedule_workout") == 1
+
+
+@pytest.mark.parametrize("sport", _SPORTS[:4])
+def test_final_top_level_sport_changed_refuses_apply_schedule(store, today, sport):
+    """The apply path: a read-back whose own sport is not running is never
+    promoted to a calendar entry."""
+    seed_current_evidence(store, today)
+    day = today + timedelta(days=2)
+
+    class _Edits(_Probe):
+        def upload_running_workout(self, workout):
+            res = super().upload_running_workout(workout)
+            self._lib()[res["workoutId"]]["sportType"] = sport
+            return res
+
+    fake = _Edits()
+    p = plan.propose(store, "easy", duration_min=30, day=day, today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
+    assert _on_day(fake, day) == [] and not out["items"][0].get("schedule_id"), out
+    assert any("MISMATCH" in w for w in out.get("warnings") or []), out
+
+
+def test_final_top_level_sport_edited_between_recheck_and_conditional(store, today, monkeypatch):
+    """The digest now covers the top-level sport: an edit to it after the
+    re-check is declined by the conditional, nothing put back."""
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    real = garmin.restore_schedule
+
+    def edit_then(client, wid, d, digest):
+        client.data["library"][wid]["sportType"] = {"sportTypeId": 2, "sportTypeKey": "cycling"}
+        return real(client, wid, d, digest)
+
+    monkeypatch.setattr(garmin, "restore_schedule", edit_then)
+    undo = owner_undo(store, fake, pid, today=today)
+    assert _on_day(fake, day) == [] and undo["status"] != "undone", undo
+    assert not [e for e in _events(store, pid) if e["action"] == "undo"
+                and e["operation"] == "schedule" and e["outcome"] == "confirmed"]
+
+
+def test_final_top_level_sport_removed_between_recheck_and_conditional(store, today, monkeypatch):
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    real = garmin.restore_schedule
+
+    def drop_then(client, wid, d, digest):
+        client.data["library"][wid].pop("sportType", None)
+        return real(client, wid, d, digest)
+
+    monkeypatch.setattr(garmin, "restore_schedule", drop_then)
+    undo = owner_undo(store, fake, pid, today=today)
+    assert _on_day(fake, day) == [] and undo["status"] != "undone", undo
+
+
+def test_final_top_level_sport_absent_is_bound_by_segment_sport(store, today):
+    """Documented choice: a read-back WITHOUT a top-level sport is accepted
+    when the segment says running (the segment sport stays mandatory)."""
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    fake.data["library"][w1].pop("sportType")
+    fake.data["library"][w1]["workoutSegments"][0]["sportType"] = {
+        "sportTypeId": 2, "sportTypeKey": "cycling"}
+    undo = owner_undo(store, fake, pid, today=today)
+    assert (undo.get("error") or "").startswith("undo refused"), undo
+    assert _on_day(fake, day) == [new]
+
+
+@pytest.mark.parametrize("kind,size", [("easy", {"duration_min": 30}),
+                                       ("long", {"distance_km": 18}),
+                                       ("threshold", {"duration_min": 45}),
+                                       ("vo2max", {"distance_km": 10})])
+def test_final_verify_accepts_every_uploaded_dto(store, today, kind, size):
+    """`to_running_workout` always sets the top-level sport; the new sport
+    check must not reject what the app itself uploads (apply path)."""
+    seed_current_evidence(store, today)
+    p = plan.propose(store, kind, day=today + timedelta(days=3), today=today, **size)
+    from runspector import planning
+    spec = planning.from_json(p["items"][0]["spec"])
+    dto = json.loads(json.dumps(garmin.to_running_workout(spec).to_dict()))
+    assert dto["sportType"]["sportTypeKey"] == "running"
+    assert garmin.verify(spec, dto) == []
+    fake = _Probe()
+    out = owner_apply(store, fake, p["id"], today=today)
+    assert out["status"] == "applied" and out["items"][0]["schedule_id"], out
+    assert out["items"][0]["verified"] is True, out
+
+
+def test_final_fixture_delete_through_another_double(store, today):
+    place_through_the_app(store, today + timedelta(days=2), "easy", today=today,
+                          duration_min=40, workout_id=5151, schedule_id=979)
+    FakeGarmin().delete_workout(5151)
+    with pytest.raises(RuntimeError):
+        FakeGarmin().get_workout_by_id(5151)
+
+
+def test_final_fixture_account_copy_is_not_aliased_by_reads(store, today):
+    """A read from the account copy is a copy: mutating it does not edit the
+    account (a test editing 'Garmin' must do so deliberately)."""
+    place_through_the_app(store, today + timedelta(days=2), "easy", today=today,
+                          duration_min=40, workout_id=5152, schedule_id=980)
+    f = FakeGarmin()
+    f.get_workout_by_id(5152)["sportType"] = "x"
+    assert FakeGarmin().get_workout_by_id(5152)["sportType"] != "x"
+
+
+def test_final_restore_after_place_through_the_app_reads_account(store, today):
+    """End to end with a separate placing double: the swap's undo reads the
+    old workout from the account and puts it back once."""
+    day = today + timedelta(days=2)
+    place_through_the_app(store, day, "easy", today=today, duration_min=40,
+                          workout_id=6161, schedule_id=991)
+    fake = _Probe(schedule={991: {"workoutId": 6161, "date": day.isoformat()}})
+    swap = plan.propose(store, "easy", duration_min=30, day=day, today=today, replaces=[991])
+    out = owner_apply(store, fake, swap["id"], today=today)
+    assert out["status"] == "applied", out
+    undo = owner_undo(store, fake, swap["id"], today=today)
+    assert undo["status"] == "undone" and _on_day(fake, day) == [6161], undo
+    assert _calls(fake, "conditional_schedule_workout") == 1
+
+
+@pytest.mark.parametrize("where", ["segment-sport", "step-target"])
+def test_final_unknown_enum_id_beside_a_known_key_is_refused(store, today, where):
+    """Same root cause as the top-level conflict: `verify.enum` ignores an id
+    it does not know when the key is known, so {id 2 (cycling), key
+    'running'} reads as running, and a target id it does not know beside
+    'no.target' reads as no target."""
+    day = today + timedelta(days=2)
+    fake = _Probe()
+    w1, pid, new = _swap(store, today, fake, day)
+    seg = fake.data["library"][w1]["workoutSegments"][0]
+    if where == "segment-sport":
+        seg["sportType"] = {"sportTypeId": 2, "sportTypeKey": "running"}
+    else:
+        seg["workoutSteps"][0]["targetType"] = {"workoutTargetTypeId": 2,
+                                                "workoutTargetTypeKey": "no.target"}
+    undo = owner_undo(store, fake, pid, today=today)
+    assert (undo.get("error") or "").startswith("undo refused"), undo
+    assert _on_day(fake, day) == [new]
