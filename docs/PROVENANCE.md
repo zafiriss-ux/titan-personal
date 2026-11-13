@@ -68,7 +68,11 @@ A python-build-standalone binary with a matching publisher digest was also downl
 
 ## CI
 
-`.github/workflows/ci.yml` runs on a standard GitHub-hosted `ubuntu-24.04` runner, approved by the Owner on 2026-11-13 for the period the repository is public. The originally planned ephemeral self-hosted runner could not be registered from the development environment.
+Runner history (all decisions kept; later ones amend earlier ones):
+
+1. **V8 execution package (original):** an ephemeral self-hosted runner inside the CTO execution environment. Not feasible: the environment cannot register a runner (report: `CI-RUNNER-FEASIBILITY.md`, Owner files).
+2. **Owner approval, 2026-11-13:** standard GitHub-hosted runner pinned to `ubuntu-24.04`, only while the repository is public. First run: 43361334959.
+3. **Owner amendment, 2026-11-13 (current):** the `ubuntu-latest` label. Because the label moves, the step "Runner environment" records the image, distribution, kernel, architecture, GCC, glibc and CPython of every run. The CPython source stays fixed at 3.15.2. This applies to development CI only, not to any production environment.
 
 | Property | How |
 |---|---|

@@ -1,7 +1,10 @@
 name: ci
 
-# R1: fake-only. Standard GitHub-hosted ubuntu-24.04 runner, Owner-approved
-# 2026-11-13 for the period the repository is PUBLIC.
+# R1: fake-only. Standard GitHub-hosted runner, Owner-approved 2026-11-13 for
+# the period the repository is PUBLIC: first pinned to ubuntu-24.04, then moved
+# to the ubuntu-latest label by a later Owner amendment the same day. The label
+# moves, so every run records the environment it actually got (step
+# "Runner environment").
 #
 # Automatic triggers: a pull request opened, synchronized or reopened (any
 # base branch), and a push to main. Nothing else: no pull_request_target, no
@@ -32,7 +35,7 @@ env:
 jobs:
   offline-tests:
     if: github.event.repository.private == false
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Guard - the repository is public now, and this is not a fork
@@ -97,6 +100,23 @@ jobs:
           print(sys.version)
           '
 
+      # Read-only: what "ubuntu-latest" actually was for this run. Prints no
+      # environment variables other than the two image fields.
+      - name: Runner environment (recorded, read-only)
+        run: |
+          echo "runner image:   ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          . /etc/os-release; echo "distribution:   $PRETTY_NAME ($VERSION_CODENAME)"
+          echo "kernel:         $(uname -r)"
+          echo "architecture:   $(uname -m)"
+          echo "gcc:            $(gcc -dumpfullversion)"
+          echo "glibc:          $(getconf GNU_LIBC_VERSION)"
+          "$TITAN_PYTHON" -I -c '
+          import platform, sys, sysconfig
+          print("cpython:       ", platform.python_version(), sys.implementation.name,
+                "Py_GIL_DISABLED=%s" % sysconfig.get_config_var("Py_GIL_DISABLED"),
+                "GIL enabled=%s" % sys._is_gil_enabled())
+          '
+
       - name: Install the locked dependencies
         run: |
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
@@ -104,7 +124,7 @@ jobs:
             "$RUNNER_TEMP/tools/bin/uv" sync --frozen --python "$TITAN_PYTHON"
 
       # A new network namespace needs root (unprivileged user namespaces are
-      # restricted on ubuntu-24.04). sudo is used ONLY to create it and bring
+      # restricted on recent Ubuntu runner images). sudo is used ONLY to create it and bring
       # loopback up: scripts/titan_offline.sh then drops to the runner's own
       # uid/gid (no groups, no capabilities, root not regainable), clears the
       # environment, and refuses to run unless an outbound connect fails.
