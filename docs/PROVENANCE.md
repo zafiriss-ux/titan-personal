@@ -66,6 +66,29 @@ CPython 3.15.2 built locally from the official python.org source.
 
 A python-build-standalone binary with a matching publisher digest was also downloaded during intake. It was **not** used and is not part of the evidence: it is not a python.org artifact.
 
+## Owner decisions D1–D7 (2026-11-13)
+
+Commits on top of the CI hardening, one per concern:
+
+| Commit | Decision | What |
+|---|---|---|
+| `e9bc652` | D2, D4, D6 | Refuse unsupported removals when filed; terminal `undone` state; writer lock and effect approval bound to their real holder. Register: BC-1, BC-3, BC-5 in `tests/TITAN_BEHAVIOUR_CHANGES.md` |
+| `7fbf805` | D5 | The 98 recorded safety-harness cases in `tests/safety/`, run by the gate. Origin, hashes and the path-only changes: `tests/safety/README.md`. CI checks out full history (`fetch-depth: 0`) so the harness can rebuild the P0 source from `91270b5` |
+| `b902a47` | D1, D3 | Cancellation limit recorded (BC-1); `docs/adr/0001-weekly-plan-authorization.md` records the BC-2 direction, not authorized |
+
+`tests/safety/data/runspector-p0.patch` is test data, not product source. It
+is applied only to a temporary copy of the pinned import, never to `src/`.
+
+The policy digest covers `write_guard.py` and `plan.py`, so these commits
+change it. An existing installation must accept the new policy before it
+writes again (fail closed, by design).
+
+## Legacy TITAN feature matrix
+
+`docs/LEGACY_TITAN_FEATURE_RETENTION_MATRIX.md` is a documentation deliverable
+from a read-only review of `zafiriss-ux/project-mayhem` at `b697add`. No code
+was copied from that repository. It does not change R1-01A scope.
+
 ## CI
 
 Runner history (all decisions kept; later ones amend earlier ones):
