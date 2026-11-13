@@ -1,0 +1,4 @@
+# CI build tooling only (never imported by the app). Regenerate with:
+#   uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-unknown-linux-gnu --no-header ci/tools.in -o ci/tools-requirements.txt
+sigstore==4.5.1
+uv==0.11.32

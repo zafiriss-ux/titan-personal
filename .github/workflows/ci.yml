@@ -1,7 +1,11 @@
 name: ci
 
-# R1: fake-only. Runs only on the repository-level ephemeral self-hosted runner
-# inside the CTO execution environment; never on a GitHub-hosted runner.
+# R1: fake-only. Standard GitHub-hosted ubuntu-24.04 runner, Owner-approved
+# 2026-11-13 for the period the repository is PUBLIC.
+#
+# Visibility guard (fail closed): the job runs only while the repository is
+# public, and only for branches of this repository (no fork code). While the
+# repository is PRIVATE the job is SKIPPED - and a skipped run is NOT a pass.
 on:
   pull_request:
   push:
@@ -14,17 +18,58 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PY_VERSION: 3.15.2
+  PY_SHA256: 8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de
+
 jobs:
   offline-tests:
-    runs-on: [self-hosted, linux, x64, titan-r1-ephemeral]
-    timeout-minutes: 30
-    env:
-      # Set by the runner host to the verified CPython 3.15.2 build (docs/PROVENANCE.md).
-      TITAN_PYTHON: ${{ vars.TITAN_PYTHON_PATH || '/opt/titan/cpython-3.15.2/bin/python3.15' }}
+    if: >-
+      github.event.repository.private == false &&
+      (github.event_name == 'push' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+
+      - name: Build tooling (hash-pinned sigstore and uv)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --no-deps --require-hashes \
+            -r ci/tools-requirements.txt
+
+      - name: Fetch CPython ${{ env.PY_VERSION }} source and verify it (SHA-256, Sigstore online)
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://www.python.org/ftp/python/$PY_VERSION/Python-$PY_VERSION.tar.xz"
+          curl -fsSL --proto '=https' -o "Python-$PY_VERSION.tar.xz" "$base"
+          curl -fsSL --proto '=https' -o "Python-$PY_VERSION.tar.xz.sigstore" "$base.sigstore"
+          echo "$PY_SHA256  Python-$PY_VERSION.tar.xz" | sha256sum -c -
+          "$RUNNER_TEMP/tools/bin/sigstore" verify identity \
+            --bundle "Python-$PY_VERSION.tar.xz.sigstore" \
+            --cert-identity hugo@python.org \
+            --cert-oidc-issuer https://github.com/login/oauth \
+            "Python-$PY_VERSION.tar.xz"
+
+      - name: Build CPython (standard GIL build, same configure line as docs/PROVENANCE.md)
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends build-essential pkg-config \
+            libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libffi-dev \
+            liblzma-dev uuid-dev
+          tar -xf "Python-$PY_VERSION.tar.xz"
+          cd "Python-$PY_VERSION"
+          ./configure --prefix="$RUNNER_TEMP/cpython" --with-ensurepip=install > configure.log \
+            || { tail -40 configure.log config.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -80 make.log; exit 1; }
+          make install > install.log 2>&1 || { tail -40 install.log; exit 1; }
+          gcc --version | head -1; ldd --version | head -1
+          sha256sum "$RUNNER_TEMP/cpython/bin/python3.15"
+          echo "TITAN_PYTHON=$RUNNER_TEMP/cpython/bin/python3.15" >> "$GITHUB_ENV"
 
       - name: Interpreter is CPython 3.15.2 with the GIL
         run: |
@@ -39,13 +84,17 @@ jobs:
 
       - name: Install the locked dependencies
         run: |
-          env -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
             UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv" \
-            uv sync --frozen --python "$TITAN_PYTHON"
+            "$RUNNER_TEMP/tools/bin/uv" sync --frozen --python "$TITAN_PYTHON"
 
+      # The gate needs a new network namespace. Unprivileged user namespaces are
+      # restricted on ubuntu-24.04, so it runs under sudo; the script clears the
+      # whole environment (tokens included) and refuses to run unless the only
+      # interface is loopback.
       - name: Tests, offline (no network but loopback, cleared environment)
         run: |
-          TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
+          sudo TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
             scripts/titan_test.sh "$RUNNER_TEMP/venv/bin/python" \
             -q --junitxml="$RUNNER_TEMP/junit.xml"
 
@@ -65,4 +114,5 @@ jobs:
         with:
           name: junit
           path: ${{ runner.temp }}/junit.xml
-          retention-days: 30
+          retention-days: 3
+          if-no-files-found: error
