@@ -26,6 +26,38 @@ from . import paths
 class Denied(ValueError):
     pass
 
+class IncompleteReceipt(RuntimeError):  # noqa: N818 - named in the R2-01 brief
+    """The provider answered a write without the identifier that proves what
+    it did (R2-01): no valid `workoutScheduleId` / `workoutId`. The write may
+    have happened, so the writer event stays 'unknown' - never 'confirmed' -
+    and nothing is retried; an operator reconciles it against Garmin. It is
+    deliberately NOT a `Denied`: a refusal proves nothing changed, this does
+    not (`plan._created_nothing` returns False for it)."""
+
+#: The receipt each write must carry before its effect is confirmed: the
+#: provider's identifier of what it created (R2-01).
+RECEIPT_FIELDS = {'schedule':'provider_schedule_id','upload':'provider_workout_id'}
+
+#: The largest identifier the store can hold (SQLite INTEGER is int64).
+RECEIPT_ID_MAX = 2**63 - 1
+
+def receipt_id(value):
+    """A provider identifier as the receipt records it, or None when `value`
+    is not one: a non-bool int in 1..RECEIPT_ID_MAX, or its CANONICAL decimal
+    string (ASCII digits, no sign, no whitespace, no leading zero), normalised
+    to int. Anything else - bool, 0, negative, '007', float, 'abc', a dict,
+    None, or an id the store cannot hold - is not proof of anything (R2-01):
+    a receipt confirmed and then not recordable is a session nobody can find."""
+    if isinstance(value,bool):
+        return None
+    if isinstance(value,int):
+        return value if 0<value<=RECEIPT_ID_MAX else None
+    if (isinstance(value,str) and 0<len(value)<=19 and value.isascii() and value.isdigit()
+            and value[0]!='0'):
+        value=int(value)
+        return value if value<=RECEIPT_ID_MAX else None
+    return None
+
 _permit = contextvars.ContextVar('writer_permit', default=None)
 # Who actually holds each writer lock of this process: (pid, db path) ->
 # (thread, asyncio task). A ContextVar alone is copied into new threads (with
@@ -395,6 +427,11 @@ def effect(operation, evidence=None):
         # restoration has no identity here and is refused.
         if operation!='schedule':raise Denied('undo writes nothing but a restoration')
         ev=evidence or {}
+        # R2-02: a restoration goes only through the provider's atomic
+        # conditional scheduling (`garmin.restore_schedule`), bound to the
+        # content digest the undo verified - never the plain schedule.
+        if not isinstance(ev.get('expected_digest'),str) or not ev['expected_digest']:
+            raise Denied('restoration requires a verified content digest (conditional scheduling)')
         _validate(store,p,'apply',today=today,
                   sessions=[_restored_session(store,p,ev.get('workout_id'),ev.get('day'))])
     if grant['revision']!=row['revision'] or grant['digest']!=_hash(intent(p)):
@@ -412,6 +449,22 @@ def effect(operation, evidence=None):
     except BaseException:
         raise
     else:
+        # R2-01: "no exception" is not a receipt. A schedule or an upload is
+        # confirmed only with the provider's valid identifier of what it
+        # created; without one the event stays 'unknown' (what arrived is
+        # recorded for the operator) and the caller learns it was unclear.
+        field=RECEIPT_FIELDS.get(operation)
+        if field is not None:
+            got=(evidence or {}).get(field) if isinstance(evidence,dict) else None
+            ident=receipt_id(got)
+            if ident is None:
+                with store._conn() as c:
+                    c.execute("UPDATE writer_events SET evidence=? WHERE seq=?",
+                              (json.dumps(evidence or {},sort_keys=True,default=repr),seq))
+                raise IncompleteReceipt(f'{operation}: provider answer carried no valid {field} '
+                                        f'({str(got)[:40]!r}); outcome unknown, '
+                                        f'operator reconciliation required')
+            evidence[field]=ident
         with store._conn() as c:
             c.execute("UPDATE writer_events SET outcome='confirmed',evidence=? WHERE seq=?",(json.dumps(evidence or {},sort_keys=True),seq))
             if operation=='unschedule':

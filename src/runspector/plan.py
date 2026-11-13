@@ -137,8 +137,14 @@ def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
     A `write_guard.Denied` is decisive: the guard raises it before the effect
     is attempted, or (conditional cancellation) when the provider declined to
     act - either way nothing changed on Garmin (R1-01A: it was read as an
-    "unclear" network failure)."""
-    from .write_guard import Denied
+    "unclear" network failure).
+
+    A `write_guard.IncompleteReceipt` is decisive the other way: Garmin
+    answered, but without the id of what it created - it may have acted
+    (R2-01). Checked before anything else."""
+    from .write_guard import Denied, IncompleteReceipt
+    if isinstance(exc, IncompleteReceipt):
+        return False
     if isinstance(exc, Denied):
         return True
     status = _http_status(exc)
@@ -1624,19 +1630,24 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     # answer; "apply again" after that was a second entry on the same day.
     store.mark_proposal_item_sending(proposal_id, SCHEDULE_CLAIM_BASE - idx)
     try:
+        # A valid calendar id or an exception: an answer without a valid id
+        # is `IncompleteReceipt`, unclear below, never a placement (R2-01).
         sid = garmin.schedule(client, wid, day)
         placed_nothing = False
-        if sid is None:
-            warnings.append(f"\"{spec.name}\" uploaded, but Garmin returned no calendar id - "
-                            f"check whether it really sits on {day}")
     except Exception as exc:  # noqa: BLE001
         sid = None
         placed_nothing = _created_nothing(exc)
-        warnings.append(
-            f"\"{spec.name}\" uploaded but NOT scheduled: {type(exc).__name__}: {exc} - "
-            + ("apply the proposal again to give it a day" if placed_nothing else
-               f"it is unclear whether it is on {day} - look at your Garmin calendar before "
-               f"applying again"))
+        if isinstance(exc, _write_guard.IncompleteReceipt):
+            # R2-01: Garmin answered, without a calendar id - the entry may be there.
+            warnings.append(f"\"{spec.name}\" uploaded, but Garmin returned no calendar id - "
+                            f"it is unclear whether it is on {day} - look at your Garmin "
+                            f"calendar before applying again")
+        else:
+            warnings.append(
+                f"\"{spec.name}\" uploaded but NOT scheduled: {type(exc).__name__}: {exc} - "
+                + ("apply the proposal again to give it a day" if placed_nothing else
+                   f"it is unclear whether it is on {day} - look at your Garmin calendar before "
+                   f"applying again"))
     if sid is None and placed_nothing:
         store.release_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx)
     elif sid is None:
@@ -1719,6 +1730,21 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
                                + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}" for r in live)
                                + f" is not allowed now ({why}). The current session stays on "
                                  f"your calendar")}
+    # R2-02: what is put back must still be exactly the session the athlete
+    # approved - read back from Garmin, the same workout, verified against
+    # its approved spec - and the adapter must be able to put it back only
+    # if that content is unchanged at the moment of scheduling (atomic
+    # conditional scheduling). Asked BEFORE anything is taken off; refused
+    # whole, nothing written. Read-only calls only.
+    digests: dict[int, str] = {}
+    if live:
+        why = _restore_content_refusal(store, client, live, digests)
+        if why:
+            return {**p, "error": ("undo refused, nothing was changed: putting back "
+                                   + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}"
+                                               for r in live)
+                                   + f" is not safe ({why}). The current session stays on "
+                                     f"your calendar")}
     wanted_restore = len(to_restore)
 
     ours = {w["workout_id"] for w in store.own_workouts() if w["workout_id"]}
@@ -1777,7 +1803,8 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
             warnings += [f"\"{r.get('title')}\" is not put back on {r.get('day')}: {why}"
                          for r in to_restore]
             to_restore = []
-    restored = _restore_replaced(store, client, proposal_id, to_restore, anchor, warnings)
+    restored = _restore_replaced(store, client, proposal_id, to_restore, anchor, warnings,
+                                 digests)
 
     start, end = anchor - timedelta(days=CALENDAR_WINDOW[0]), anchor + timedelta(days=CALENDAR_WINDOW[1])
     try:
@@ -1845,8 +1872,35 @@ def _uncertain_days(store: Store, proposal_id: str, p: dict) -> list[str]:
     return named + (["a day of this proposal"] if any(not d for d in days) and not named else [])
 
 
+def _restore_content_refusal(store: Store, client, entries: list[dict],
+                             digests: dict[int, str]) -> str | None:
+    """Read-only, for undo BEFORE anything is taken off (R2-02): why putting
+    `entries` (replaces entries) back is not safe, or None - and then the
+    content digest of each verified workout in `digests`. Not safe: the
+    adapter has no atomic conditional scheduling, the approved spec is not
+    on record, or the workout read back from Garmin is unreadable, another
+    workout, or no longer exactly that spec."""
+    if not garmin.can_restore_safely(type(client)):
+        return garmin.CANNOT_RESTORE
+    specs = store.workout_specs()
+    for r in entries:
+        try:
+            wid = int(r["workout_id"])
+        except (KeyError, TypeError, ValueError):
+            return "the workout to put back is not known"
+        if wid not in specs:
+            return f"the approved session of workout {wid} is not on record"
+        try:
+            digests[wid] = garmin.verified_content(client, wid, planning.from_json(specs[wid]))
+        except ValueError as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001 — an unreadable spec is a refusal
+            return f"the approved session of workout {wid} does not read ({type(exc).__name__})"
+    return None
+
+
 def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], anchor: date,
-                      warnings: list[str]) -> list[dict]:
+                      warnings: list[str], digests: dict[int, str] | None = None) -> list[dict]:
     """Put back what a swap took off the calendar - the other half of undoing it.
 
     Undoing a red-day swap removed the easy run and left the day empty: the
@@ -1870,8 +1924,28 @@ def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], 
             r["restored"], r["rev"] = "past", int(r.get("rev") or 0) + 1
             warnings.append(f"\"{r.get('title')}\" on {r['day']} is not put back - that day is past")
             continue
+        wid = int(r["workout_id"])
+        # R2-02: checked again right before the write (the preflight may be a
+        # while ago); a workout that changed, or a digest that is not the one
+        # the preflight verified, is refused here with nothing written. The
+        # conditional scheduling then closes the window up to the write itself.
+        expected = (digests or {}).get(wid)
         try:
-            sid = garmin.schedule(client, int(r["workout_id"]), day)
+            spec = planning.from_json(store.workout_specs()[wid])
+            now = garmin.verified_content(client, wid, spec)
+        except Exception as exc:  # noqa: BLE001 — a refusal, nothing written
+            now, why = None, (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+        else:
+            why = None if expected and now == expected else \
+                "the workout changed on Garmin since the undo checked it"
+        if why:
+            retry = True
+            warnings.append(f"\"{r.get('title')}\" is not put back on {r['day']}: {why} - "
+                            f"nothing was written. Put it back in Garmin Connect yourself if "
+                            f"you still want it")
+            continue
+        try:
+            sid = garmin.restore_schedule(client, wid, day, expected)
         except Exception as exc:  # noqa: BLE001 — reported, the athlete decides
             if _created_nothing(exc):
                 retry = True

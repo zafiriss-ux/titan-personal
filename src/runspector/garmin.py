@@ -902,26 +902,108 @@ def to_running_workout(spec):
             workoutSteps=steps)])
 
 
+def _answer_field(res, key):
+    """`key` of a provider answer, None when the answer is not a dict (None,
+    [], "", "OK" ...): such an answer is an incomplete receipt (R2-01), never
+    an AttributeError the caller could not tell from a refusal."""
+    return res.get(key) if isinstance(res, dict) else None
+
+
 def upload_workout(client, spec) -> int:
     """Upload; returns Garmin's workout id. Raises on failure - the caller
-    reports it, nothing here guesses."""
-    from .write_guard import effect
+    reports it, nothing here guesses. An answer without a valid `workoutId`
+    raises `write_guard.IncompleteReceipt` from the effect, which leaves the
+    upload 'unknown' (Garmin may have stored it) - R2-01."""
+    from .write_guard import effect, receipt_id
     with effect('upload', {}) as receipt:
         res = client.upload_running_workout(to_running_workout(spec))
-        receipt['provider_workout_id'] = (res or {}).get('workoutId')
-    wid = (res or {}).get("workoutId")
-    if not wid:
-        raise RuntimeError(f"upload returned no workoutId: {str(res)[:200]}")
-    return int(wid)
+        receipt['provider_workout_id'] = receipt_id(_answer_field(res, 'workoutId'))
+    return receipt['provider_workout_id']
 
 
-def schedule(client, workout_id: int, day: date) -> int | None:
-    from .write_guard import effect
+def schedule(client, workout_id: int, day: date) -> int:
+    """Schedule; returns Garmin's calendar id, always a valid one. An answer
+    without a valid `workoutScheduleId` raises `IncompleteReceipt` (R2-01):
+    the entry may exist, so the schedule effect stays 'unknown'."""
+    from .write_guard import effect, receipt_id
     with effect('schedule', {'workout_id':int(workout_id),'day':day.isoformat()}) as receipt:
         res = client.schedule_workout(int(workout_id), day.isoformat())
-        receipt['provider_schedule_id'] = (res or {}).get('workoutScheduleId')
-    sid = (res or {}).get("workoutScheduleId")
-    return int(sid) if sid else None
+        receipt['provider_schedule_id'] = receipt_id(_answer_field(res, 'workoutScheduleId'))
+    return receipt['provider_schedule_id']
+
+
+def content_digest(dto) -> str:
+    """The stable digest of a workout's EXECUTABLE content: sha256 over the
+    canonical JSON (sorted keys, no whitespace, no NaN) of its
+    `workoutSegments` - every step, repeat, end condition and target, and
+    the step metadata Garmin keeps beside them - together with the workout's
+    top-level `sportType` (what the watch runs it as; null when absent). Name,
+    description and the estimated duration are display fields and are left
+    out. Any change inside the segments changes the digest, so a conditional
+    restore (`restore_schedule`) bound to it declines for any edit, not only
+    the ones `verify` would name. Raises ValueError for a DTO without a
+    segment list (R2-02)."""
+    import hashlib
+    import json
+    if not isinstance(dto, dict) or not isinstance(dto.get('workoutSegments'), list):
+        raise ValueError('workout DTO has no segment list')
+    canonical = json.dumps({'sportType': dto.get('sportType'),
+                            'workoutSegments': dto['workoutSegments']},
+                           sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def verified_content(client, workout_id: int, spec) -> str:
+    """Read-only, for a RESTORATION (R2-02): read the workout back from
+    Garmin, check that the DTO is the workout asked for (`verify` does not
+    look at `workoutId`) and that its executable content is still exactly the
+    approved `spec`. Returns its `content_digest`; raises ValueError with the
+    reason otherwise (read failure, malformed DTO, other identity, any
+    `verify` problem). Never writes."""
+    from .write_guard import receipt_id
+    wid = int(workout_id)
+    try:
+        dto = read_back(client, wid)
+    except Exception as exc:  # noqa: BLE001 — unreadable is a refusal, never a guess
+        raise ValueError(f'could not read workout {wid} back from Garmin ({type(exc).__name__})') from None
+    if not isinstance(dto, dict):
+        raise ValueError(f'workout {wid} read back from Garmin is malformed')
+    if receipt_id(dto.get('workoutId')) != wid:
+        raise ValueError(f'Garmin answered for another workout than {wid}')
+    problems = verify(spec, dto)
+    if problems:
+        raise ValueError(f'workout {wid} was changed on Garmin since it was approved: '
+                         + '; '.join(problems[:3]))
+    try:
+        return content_digest(dto)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f'workout {wid} read back from Garmin is malformed ({exc})') from None
+
+
+def restore_schedule(client, workout_id: int, day: date, expected_digest: str) -> int:
+    """Put a replaced workout back on `day` - ONLY through the provider's
+    atomic conditional scheduling: "schedule this workout only if its content
+    still has this digest" (R2-02: a read-back then a plain schedule leaves a
+    window in which the workout can be edited on Garmin). Returns the valid
+    calendar id. Raises `Denied` - nothing was scheduled - when the adapter
+    has no such call or the provider declines (answers exactly `False`);
+    `IncompleteReceipt` when it answered without a valid calendar id.
+
+    Only `False` is a decline. Any other answer is what the scheduling
+    produced: a falsy one (None, {}, []) is an incomplete receipt and the
+    outcome stays unknown, because a provider that scheduled and lost the id
+    must never be read as one that refused."""
+    from .write_guard import Denied, effect, receipt_id
+    conditional = getattr(client, 'conditional_schedule_workout', None)
+    if not callable(conditional):
+        raise Denied('provider offers no conditional scheduling; restoration is disabled')
+    with effect('schedule', {'workout_id':int(workout_id),'day':day.isoformat(),
+                             'expected_digest':expected_digest}) as receipt:
+        res = conditional(int(workout_id), day.isoformat(), expected_digest)
+        if res is False:
+            raise Denied('workout content changed on Garmin; the conditional restore declined')
+        receipt['provider_schedule_id'] = receipt_id(_answer_field(res, 'workoutScheduleId'))
+    return receipt['provider_schedule_id']
 
 
 #: Client capabilities the write path uses ONLY when the client offers them,
@@ -931,7 +1013,11 @@ def schedule(client, workout_id: int, day: date) -> int | None:
 #: - a swap, a move, a removal, an undo - is refused before any remote call.
 #: That is the deliberate fail-closed state for V12 until a provider capability
 #: with these semantics is verified (handoff FOUNDATION-ADR, reversal conditions).
-OPTIONAL_CLIENT_CAPABILITIES = frozenset({"conditional_unschedule_workout"})
+#: Nor is there a conditional ("schedule this workout only if its content still
+#: has this digest") scheduling, so an undo that would put a replaced session
+#: back is refused up front as well (R2-02, `can_restore_safely`).
+OPTIONAL_CLIENT_CAPABILITIES = frozenset({"conditional_unschedule_workout",
+                                          "conditional_schedule_workout"})
 
 
 def adapter_class():
@@ -949,6 +1035,23 @@ def can_cancel_safely(adapter=None) -> bool:
     before it is filed or offered (D1, D2). No remote call is made."""
     cls = adapter if adapter is not None else adapter_class()
     return callable(getattr(cls, "conditional_unschedule_workout", None))
+
+
+def can_restore_safely(adapter=None) -> bool:
+    """True only if the adapter offers the atomic conditional scheduling a
+    restoration requires (`restore_schedule`): `conditional_schedule_workout
+    (workout_id, date_str, expected_digest)`. False for the pinned
+    garminconnect, so an undo that would put a replaced session back is
+    refused up front there (R2-02) - as undo-by-removal already is (D1).
+    No remote call is made."""
+    cls = adapter if adapter is not None else adapter_class()
+    return callable(getattr(cls, "conditional_schedule_workout", None))
+
+
+#: What the athlete is told when an undo would put a session back and the
+#: adapter cannot do that safely (R2-02).
+CANNOT_RESTORE = ("this Garmin connection has no safe way to put a session back "
+                  "(no conditional scheduling that checks the workout is unchanged)")
 
 
 #: What the athlete is told when a change needs an entry taken off and the
@@ -1038,6 +1141,13 @@ def verify(spec, dto: dict) -> list[str]:
 
     try:
         if not isinstance(dto, dict): raise ValueError('workout DTO missing')
+        # The workout's own sport, what the watch runs it as (R2-02 review F2).
+        # `to_running_workout` always uploads it as running; a DTO without it
+        # is accepted (the segment's sport below is required either way), one
+        # that names any other sport is not this session.
+        if dto.get('sportType') is not None and enum(
+                dto['sportType'], 'sportTypeId', 'sportTypeKey', {1: 'running'}) != 'running':
+            raise ValueError('sport mismatch')
         segments = dto.get('workoutSegments')
         if not isinstance(segments, list) or len(segments) != 1: raise ValueError('running segment missing/extra')
         seg = segments[0]

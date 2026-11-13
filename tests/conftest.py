@@ -71,6 +71,8 @@ def _isolated_env(tmp_path, monkeypatch):
     anchors = tmp_path.parent / f"{tmp_path.name}-anchors"
     anchors.mkdir(mode=0o700, exist_ok=True)
     monkeypatch.setenv("RUNSPECTOR_RECOVERY_ANCHOR_DIR", str(anchors))
+    # One Garmin account per test (see `place_through_the_app`).
+    ACCOUNT_LIBRARY.clear()
 
 @pytest.fixture(autouse=True)
 def _no_worker_outlives_its_test():
@@ -209,6 +211,9 @@ def place_through_the_app(store: Store, day: date, kind: str, *, today: date,
     p = plan.propose(store, kind, day=day, today=today, **size)
     placing = FakeGarmin(next_workout_ids=[workout_id], next_schedule_ids=[schedule_id])
     out = owner_apply(store, placing, p["id"], today=today)
+    # The workout stays in the athlete's Garmin library, whichever double the
+    # test talks to next: an undo reads it back before putting it back (R2-02).
+    ACCOUNT_LIBRARY.update(placing.data.get("library", {}))
     item = (out.get("items") or [{}])[0]
     assert out.get("status") == "applied" and item.get("workout_id") == workout_id \
         and item.get("schedule_id") == schedule_id, out
@@ -299,6 +304,15 @@ def own_ids(store) -> list[int]:
     return [w["workout_id"] for w in store.own_workouts()]
 
 
+#: The athlete's Garmin workout LIBRARY for the current test, as one account:
+#: the workouts `place_through_the_app` uploaded earlier through its own double.
+#: `FakeGarmin.get_workout_by_id` falls back to it, so a later double of the
+#: same test reads back the same, unchanged workout - as Garmin would. A test
+#: that changes or removes a workout does so in its own double's `library`,
+#: which is read first. Emptied before every test (`_isolated_env`).
+ACCOUNT_LIBRARY: dict = {}
+
+
 class FakeGarmin:
     """Garmin client double: every endpoint answers from `data`, default empty."""
 
@@ -387,11 +401,17 @@ class FakeGarmin:
         try:
             return self._lib()[int(workout_id)]
         except KeyError:
-            raise RuntimeError(f"no workout {workout_id}") from None
+            pass
+        if int(workout_id) in ACCOUNT_LIBRARY:
+            import copy as _copy
+            return _copy.deepcopy(ACCOUNT_LIBRARY[int(workout_id)])
+        raise RuntimeError(f"no workout {workout_id}")
 
     def delete_workout(self, workout_id):
         self.data.setdefault("deleted", []).append(int(workout_id))
         self._lib().pop(int(workout_id), None)
+        # Gone from the account too: never read back or scheduled again.
+        ACCOUNT_LIBRARY.pop(int(workout_id), None)
 
     def schedule_workout(self, workout_id, date_str):
         sched = self.data.setdefault("schedule", {})
@@ -421,6 +441,25 @@ class FakeGarmin:
             return False
         self.unschedule_workout(int(scheduled_workout_id))
         return True
+
+    def conditional_schedule_workout(self, workout_id, date_str, expected_digest):
+        """FAKE-ONLY capability (R2-02): schedule `workout_id` on `date_str`
+        only if its content in the library still has `expected_digest`
+        (`garmin.content_digest`), checked and scheduled in one step. The real
+        garminconnect client has no such call, so restoration is disabled
+        there (`garmin.can_restore_safely`). Declines with exactly `False`
+        (nothing scheduled) - the only answer `garmin.restore_schedule` reads
+        as a refusal. Otherwise it goes through `schedule_workout`, so a
+        subclass that overrides that still takes effect, and its answer
+        (receipt or not) is returned as it is."""
+        from runspector import garmin as _garmin
+        try:
+            now = _garmin.content_digest(self.get_workout_by_id(workout_id))
+        except (RuntimeError, ValueError, TypeError):
+            return False
+        if now != expected_digest:
+            return False
+        return self.schedule_workout(workout_id, date_str)
 
     def push_workout_to_device(self, workout_id=None, device_id=None):
         self.data.setdefault("pushed", []).append(int(workout_id))

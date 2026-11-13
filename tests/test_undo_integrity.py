@@ -329,6 +329,7 @@ def test_p1_02_restore_under_a_hard_decision_puts_the_same_workout_back(store, t
                  if e["action"] == "undo" and e["operation"] == "schedule"
                  and e["outcome"] == "confirmed"]
     assert confirmed == [{"workout_id": hard_wid, "day": today.isoformat(),
+                          "expected_digest": garmin.content_digest(fake.get_workout_by_id(hard_wid)),
                           "provider_schedule_id": sid}], confirmed
     assert not [e for e in _writer_events(store, easy["id"]) if e["outcome"] == "unknown"]
 

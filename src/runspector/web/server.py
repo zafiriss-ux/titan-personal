@@ -157,7 +157,9 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     # same before the approval, after an apply, a failure or a reload. It was
     # True for anything not (yet) scheduled, so the card promised an undo the
     # connection could not perform once the session was on Garmin.
-    view["can_undo"] = can_cancel
+    # R2-02: undoing a proposal that took sessions off also puts them back,
+    # which needs the adapter's conditional scheduling as well.
+    view["can_undo"] = can_cancel and (not p.get("replaces") or garmin.can_restore_safely())
     if view["status"] == "open" and p.get("replaces") and not can_cancel:
         view["unsupported"] = (f"{garmin.CANNOT_CANCEL}. Make this change in Garmin Connect "
                                f"yourself.")
