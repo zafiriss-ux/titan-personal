@@ -153,8 +153,11 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     # button is offered for an effect it is known not to support.
     from .. import garmin
     can_cancel = garmin.can_cancel_safely()
-    view["can_undo"] = can_cancel or not any(
-        it.get("schedule_id") for it in (p.get("items") or []) if isinstance(it, dict))
+    # R1-01A audit P2-04: the adapter's capability for the future effect, the
+    # same before the approval, after an apply, a failure or a reload. It was
+    # True for anything not (yet) scheduled, so the card promised an undo the
+    # connection could not perform once the session was on Garmin.
+    view["can_undo"] = can_cancel
     if view["status"] == "open" and p.get("replaces") and not can_cancel:
         view["unsupported"] = (f"{garmin.CANNOT_CANCEL}. Make this change in Garmin Connect "
                                f"yourself.")

@@ -202,7 +202,9 @@ test("renderProposal: the preview is escaped, the button is the only write, and 
   // Applied is not the end of the story: taking it back off is the other half,
   // and a write that cannot be undone is a write nobody makes the first time.
   assert.ok(done.includes('data-undo="p-20260922-101010-abcd"'), "applied offers the way back");
-  assert.ok(done.includes("Take off watch"));
+  // R1-01A P2-04: a capable adapter (can_undo not false) offers the
+  // cancellation under the name the hardening gave it.
+  assert.ok(done.includes("Cancel on Garmin"));
   const offNoSession = renderProposal({ ...p, status: "applied", workouts: [900001] },
                                       { canApply: false });
   assert.ok(/data-undo[^>]*disabled/s.test(offNoSession), "and it is off without a login too");
@@ -233,10 +235,39 @@ test("renderProposal: the button that writes says what changes and that it can b
   const open = renderProposal({ id: "p-20260921-090000-ab12", status: "open", days: 1,
                                 day: "2026-09-21", preview: "…" }, {});
   assert.match(open, /nothing else on your calendar changes/);
-  assert.match(open, /Take off watch/);
+  // R1-01A P2-04: with a capable adapter the note promises the removal.
+  assert.match(open, /"Cancel on Garmin" removes it again/);
   const done = renderProposal({ id: "p-20260921-090000-ab12", status: "applied", days: 1,
                                 pending: 0, workouts: [900001], preview: "…" }, {});
   assert.doesNotMatch(done, /proposal-net/, "nothing left to write, nothing to reassure about");
+  assert.match(done, /data-undo="p-20260921-090000-ab12"/, "applied offers the cancellation");
+});
+
+test("renderProposal: an adapter that cannot cancel safely promises no undo (P2-04)", async () => {
+  // R1-01A P2-04: can_undo === false (the real pinned adapter) - before the
+  // approval and after the apply there is no undo button and no promise of
+  // one; the athlete is told to remove it in Garmin Connect.
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const base = { id: "p-20260921-090000-ab12", days: 1, day: "2026-09-21", preview: "…",
+                 can_undo: false };
+  const flat = s => s.split(/\s+/).join(" ");
+  const open = flat(renderProposal({ ...base, status: "open" }, {}));
+  assert.doesNotMatch(open, /data-undo/);
+  assert.doesNotMatch(open, /Cancel on Garmin/);
+  assert.doesNotMatch(open, /removes it again/);
+  assert.match(open, /you can remove it in Garmin Connect/);
+  const done = flat(renderProposal({ ...base, status: "applied", pending: 0,
+                                     workouts: [900001] }, {}));
+  assert.doesNotMatch(done, /data-undo/);
+  assert.doesNotMatch(done, /Cancel on Garmin/);
+  assert.match(done, /use Garmin Connect/);
+  const half = flat(renderProposal({ ...base, days: 2, status: "applied", pending: 1,
+                                     workouts: [900001] }, {}));
+  assert.doesNotMatch(half, /data-undo/);
+  assert.doesNotMatch(half, /Cancel on Garmin/);
+  assert.match(half, /use Garmin Connect/);
+  const undone = flat(renderProposal({ ...base, status: "undone", undone_at: "2026-09-21T10:00:00" }, {}));
+  assert.doesNotMatch(undone, /data-undo|data-apply|Cancel on Garmin/);
 });
 
 test("todayCard: a card made before the athlete checked in is out of date", () => {
