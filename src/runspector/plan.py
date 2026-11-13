@@ -141,8 +141,15 @@ def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
 
     A `write_guard.IncompleteReceipt` is decisive the other way: Garmin
     answered, but without the id of what it created - it may have acted
-    (R2-01). Checked before anything else."""
+    (R2-01). Checked before anything else.
+
+    A `write_guard.AmbiguousOutcome` ANYWHERE in the cause chain is decisive
+    the same way (R3-01): the provider's answer to a cancellation was neither
+    yes nor no, so no wrapper, message or nested cause makes it a no-op.
+    Checked before anything else, the whole chain down."""
     from .write_guard import Denied, IncompleteReceipt
+    if _depth == 0 and _ambiguous_in_chain(exc):
+        return False
     if isinstance(exc, IncompleteReceipt):
         return False
     if isinstance(exc, Denied):
@@ -169,6 +176,46 @@ def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
     if isinstance(exc, ConnectionError):
         return False
     return any(h in name for h in _CREATED_NOTHING_HINTS)
+
+
+def _ambiguous_in_chain(exc: BaseException) -> bool:
+    """True when `exc` or any cause/context below it is a
+    `write_guard.AmbiguousOutcome` (R3-01)."""
+    from .write_guard import AmbiguousOutcome
+    seen: set[int] = set()
+    todo: list[BaseException] = [exc]
+    while todo and len(seen) < 32:
+        e = todo.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, AmbiguousOutcome):
+            return True
+        todo += [c for c in (e.__cause__, e.__context__) if c is not None]
+    return False
+
+
+def _cancel_unresolved(store: Store, r: dict) -> bool:
+    """The cancellation of replaces entry `r` went out and its outcome is
+    still open (`write_guard.cancellation_unresolved`, R3-01)."""
+    try:
+        return _write_guard.cancellation_unresolved(store, int(r["schedule_id"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _depends_on(p: dict, idx: int, entries: list[dict]) -> bool:
+    """Session `idx` takes the place of one of `entries` (replaces entries):
+    the one it was filed for (`for_item`), or one on its own day. A plain
+    swap (`propose(..., replaces=...)`) records no relation, so each of its
+    sessions may be what replaces the entry (R3-02)."""
+    if not entries:
+        return False
+    if p.get("change") is not True:
+        return True
+    items = p.get("items") or []
+    day = items[idx].get("day") if idx < len(items) else None
+    return any(r.get("for_item") == idx or (day and r.get("day") == day) for r in entries)
 
 
 def _path(proposal_id: str) -> Path:
@@ -395,6 +442,13 @@ def _reconcile(store: Store, p: dict) -> dict:
         p["put_back_unresolved"] = True
     else:
         p.pop("put_back_unresolved", None)
+    # R3-01: an entry whose cancellation went out with an open outcome - from
+    # the writer ledger, so a crash before the file was saved still counts.
+    for r in p.get("replaces") or []:
+        if r.get("removed") is not True and _cancel_unresolved(store, r):
+            r["cancel_unresolved"] = True
+        else:
+            r.pop("cancel_unresolved", None)
     if not p["items"]:
         # A change that only takes sessions off has nothing to upload: it is
         # applied while an entry it took off is off, and open again once undo
@@ -1433,6 +1487,20 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
     # hands calendar ids out again. It is tried again only against a calendar
     # read fresh from Garmin, never against a mirror that could not be
     # refreshed then (iter).
+    # R3-01: an entry whose cancellation went out and has no settled outcome
+    # (an ambiguous answer, a lost answer, a crash) is neither sent again nor
+    # inferred off from a calendar read: a missing entry does not say WHO took
+    # it off, and recording it as removed would let undo put back a session
+    # the athlete deleted and let the replacement go up on the strength of a
+    # removal nobody confirmed. It waits for operator reconciliation.
+    for r in [r for r in todo if _cancel_unresolved(store, r)]:
+        r["unclear"], r["cancel_unresolved"] = True, True
+        warnings.append(f"\"{r.get('title')}\" on {r.get('day')}: whether it came off is "
+                        f"unknown (an earlier cancellation has no settled answer from Garmin) - "
+                        f"it is not sent again; check Garmin Connect, operator reconciliation "
+                        f"required")
+        retry_replaces = True
+    todo = [r for r in todo if not r.get("cancel_unresolved")]
     if any(r.get("unclear") for r in todo):
         lo, hi = anchor - timedelta(days=CALENDAR_WINDOW[0]), anchor + timedelta(days=CALENDAR_WINDOW[1])
         try:
@@ -1441,16 +1509,16 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
             complete = False
         if complete:
             store.replace_scheduled_workouts(fresh_cal, lo, hi)
-            # Gone from the calendar read just now: it DID come off, the answer
-            # was lost - recorded as off, so undo can put it back (round 2: the
-            # retry said "did NOT remove ... remove it yourself").
+            # Gone from the calendar read just now. R3-01: what is left here
+            # never had a cancellation go out (an unsettled one is set aside
+            # above), so the app did NOT take it off - someone else did. Not
+            # recorded as this app's removal: undo has nothing to put back.
             for r in [r for r in todo if r.get("unclear")]:
                 if _scheduled_workout_id(store, int(r["schedule_id"]), today=anchor) is None:
-                    r.update(removed=True, restored=None, rev=int(r.get("rev") or 0) + 1)
+                    r.update(removed=False, rev=int(r.get("rev") or 0) + 1)
                     r.pop("unclear", None)
-                    warnings.append(f"\"{r.get('title')}\" did come off {r.get('day')} - Garmin's "
-                                    f"earlier answer was lost")
-                    _after_removal(store, r, proposal_id, warnings)
+                    warnings.append(f"\"{r.get('title')}\" is no longer on {r.get('day')} - it was "
+                                    f"not taken off by this app, so an undo puts nothing back")
             todo = [r for r in todo if r.get("removed") is None]
         else:
             for r in [r for r in todo if r.get("unclear")]:
@@ -1497,10 +1565,17 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
             retry_replaces = True
             r["unclear"] = not _created_nothing(exc)
             if _created_nothing(exc):
-                stays = ("both are on the calendar now" if p["items"]
-                         else "it is still on the calendar")
+                # R3-02: the session that replaces it waits (below) - never
+                # both on the calendar.
+                stays = ("it is still on the calendar and the session that replaces it waits"
+                         if p["items"] else "it is still on the calendar")
                 warnings.append(f"could not remove \"{r.get('title')}\" from {r.get('day')} "
                                 f"({_why(exc)}) - {stays}; apply again to retry")
+            elif _cancel_unresolved(store, r) or _ambiguous_in_chain(exc):
+                r["cancel_unresolved"] = True
+                warnings.append(f"unclear whether \"{r.get('title')}\" came off {r.get('day')} "
+                                f"({type(exc).__name__}) - it is not sent again; check Garmin "
+                                f"Connect, operator reconciliation required")
             else:
                 warnings.append(f"unclear whether \"{r.get('title')}\" came off {r.get('day')} "
                                 f"({type(exc).__name__}) - apply again: it is checked against your "
@@ -1528,6 +1603,26 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
         store.release_proposal_item(proposal_id, REPLACES_CLAIM_INDEX)
 
     failed_first: str | None = None
+    # R3-02: a session that takes the place of an entry is put on Garmin only
+    # once that entry is CONFIRMED off. Refused, unclear, unsettled or not
+    # tried (another apply holds it): the replacement waits, never both on
+    # the calendar. Sessions that replace nothing go ahead.
+    not_off = [r for r in p.get("replaces") or [] if r.get("removed") is None]
+    waiting = [i for i in pending if _depends_on(p, i, not_off)]
+    for i in waiting:
+        it = p["items"][i]
+        rel = [r for r in not_off if _depends_on(p, i, [r])]
+        unsettled = any(r.get("cancel_unresolved") for r in rel)
+        warnings.append(
+            f"{it['day']} \"{it['spec'].get('name') or 'session'}\" is not put on Garmin: "
+            + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}" for r in rel)
+            + (" may still be on the calendar (Garmin's answer was not settled) - check Garmin "
+               "Connect; operator reconciliation required" if unsettled else
+               " has not come off - apply again once it is off"))
+        if unsettled and not failed_first:
+            failed_first = ("not complete: a session that replaces an entry is not put on Garmin "
+                            "while that entry may still be on the calendar - check Garmin Connect")
+    pending = [i for i in pending if i not in waiting]
     for idx in pending:
         it = p["items"][idx]
         spec = planning.from_json(it["spec"])
@@ -1768,7 +1863,15 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         try:
             garmin.unschedule(client, sid)
         except Exception as exc:  # noqa: BLE001
-            warnings.append(f"{it['day']}: could not take it off ({type(exc).__name__}: {exc})")
+            if not _created_nothing(exc):
+                # R3-01: not off as far as anyone knows. Kept as placed, its
+                # claim kept, the day named (`_uncertain_days`), never re-sent.
+                again = (" - it is not sent again" if _write_guard.cancellation_unresolved(store, sid)
+                         else "")
+                warnings.append(f"{it['day']}: unclear whether it came off "
+                                f"({type(exc).__name__}){again}; check Garmin Connect")
+            else:
+                warnings.append(f"{it['day']}: could not take it off ({type(exc).__name__}: {exc})")
             continue
         log.info("unscheduled %s (workout %s) undoing proposal %s", sid, wid, proposal_id)
         it["schedule_id"] = None
@@ -2143,9 +2246,15 @@ def _rewrite_items(match, change) -> None:
 def retry_of(p: dict) -> int:
     """Calendar entries of an applied proposal that Garmin refused to take
     off - nothing happened, so another apply may try (`apply`)."""
-    if p.get("status") != "applied":
+    status = p.get("status")
+    if status not in ("applied", "open"):
         return 0
-    return sum(1 for r in p.get("replaces") or [] if r.get("removed") is None and not r.get("restored"))
+    # R3-02: an open proposal whose removal was tried and refused holds its
+    # replacement back, so it has a retry too. R3-01: an entry whose
+    # cancellation has no settled outcome is never retried.
+    return sum(1 for r in p.get("replaces") or [] if r.get("removed") is None
+               and not r.get("restored") and not r.get("cancel_unresolved")
+               and (status == "applied" or int(r.get("rev") or 0) > 0))
 
 
 def describe_result(p: dict) -> str:

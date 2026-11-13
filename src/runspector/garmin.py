@@ -1062,14 +1062,29 @@ CANNOT_CANCEL = ("this Garmin connection has no safe way to take a calendar entr
 
 
 def unschedule(client, schedule_id: int) -> None:
-    from .write_guard import effect, owner_target, Denied
+    """Atomic conditional cancellation through the write guard. The declared
+    interface answers a bool (R3-01): exactly `True` is a cancellation (the
+    only answer the effect confirms, via `acknowledged`), exactly `False` a
+    decisive refusal (`Denied`, the entry stays, the event stays 'unknown' as
+    before). Anything else - a dict, a string, 1, 0, None, a list - is
+    `AmbiguousOutcome`: the event stays 'unknown' and only the answer's type
+    name is recorded, never the payload."""
+    from .write_guard import effect, owner_target, Denied, AmbiguousOutcome
     conditional = getattr(client, "conditional_unschedule_workout", None)
     if conditional is None:
         raise Denied('provider offers no conditional cancellation; calendar removal is disabled')
     wid, remote = owner_target(client, int(schedule_id))
-    with effect('unschedule', {'schedule_id':int(schedule_id),'workout_id':wid,'remote':remote}):
-        if not conditional(int(schedule_id), wid):
+    with effect('unschedule', {'schedule_id':int(schedule_id),'workout_id':wid,'remote':remote}) as ev:
+        res = conditional(int(schedule_id), wid)
+        if res is True:
+            ev['acknowledged'] = True
+        elif res is False:
             raise Denied('remote identity changed at conditional cancellation')
+        else:
+            ev['answer_type'] = type(res).__name__[:40]
+            raise AmbiguousOutcome(f'conditional cancellation answered {type(res).__name__[:40]}, '
+                                   f'not a boolean; outcome unknown, operator reconciliation '
+                                   f'required')
 
 
 def push_to_device(client, workout_id: int) -> None:

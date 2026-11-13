@@ -34,6 +34,17 @@ class IncompleteReceipt(RuntimeError):  # noqa: N818 - named in the R2-01 brief
     deliberately NOT a `Denied`: a refusal proves nothing changed, this does
     not (`plan._created_nothing` returns False for it)."""
 
+class AmbiguousOutcome(RuntimeError):  # noqa: N818 - named in the R3-01 brief
+    """The provider answered a conditional cancellation with something that is
+    neither exactly `True` (cancelled) nor exactly `False` (declined) - a dict,
+    a string, 1, 0, None, ... (R3-01). The entry may or may not be off, so
+    the writer event stays 'unknown', nothing is retried and an operator
+    reconciles it against Garmin. Also raised, before anything is sent, for a
+    schedule id whose earlier cancellation is still unresolved
+    (`cancellation_unresolved`). Deliberately NOT a `Denied`: a refusal proves
+    nothing changed, this does not (`plan._created_nothing` returns False for
+    it wherever it sits in the cause chain)."""
+
 #: The receipt each write must carry before its effect is confirmed: the
 #: provider's identifier of what it created (R2-01).
 RECEIPT_FIELDS = {'schedule':'provider_schedule_id','upload':'provider_workout_id'}
@@ -446,9 +457,37 @@ def effect(operation, evidence=None):
                   (seq,pid,action,grant['principal'],row['revision'],row['epoch'],grant['digest'],operation,json.dumps(evidence or {},sort_keys=True),'unknown'))
     try:
         yield evidence
-    except BaseException:
+    except BaseException as exc:
+        if operation=='unschedule':
+            # R3-01: the event stays 'unknown' (a declined cancellation too -
+            # historical policy). What is recorded is bounded and sanitised -
+            # the failure's class and whether it PROVES nothing was cancelled -
+            # so a later cancellation of the same entry is sent again only
+            # after a proven no-op (`cancellation_unresolved`). A crash or a
+            # process that died before this line proves nothing.
+            from . import plan
+            try:
+                nothing=isinstance(exc,Exception) and plan._created_nothing(exc)
+                ev=dict(evidence) if isinstance(evidence,dict) else {}
+                ev['failure']={'class':type(exc).__name__[:60],'nothing_sent':bool(nothing)}
+                with store._conn() as c:
+                    c.execute("UPDATE writer_events SET evidence=? WHERE seq=?",
+                              (json.dumps(ev,sort_keys=True,default=repr),seq))
+            except Exception:  # noqa: BLE001 - recording must never mask the failure
+                pass
         raise
     else:
+        acked=isinstance(evidence,dict) and evidence.get('acknowledged') is True
+        if operation=='unschedule' and not acked:
+            # R3-01: "no exception" is not a cancellation. Confirmed only when
+            # the wrapper saw the provider answer exactly True.
+            ev=dict(evidence) if isinstance(evidence,dict) else {}
+            ev['failure']={'class':'AmbiguousOutcome','nothing_sent':False}
+            with store._conn() as c:
+                c.execute("UPDATE writer_events SET evidence=? WHERE seq=?",
+                          (json.dumps(ev,sort_keys=True,default=repr),seq))
+            raise AmbiguousOutcome('unschedule: no explicit acknowledgement of the conditional '
+                                   'cancellation; outcome unknown, operator reconciliation required')
         # R2-01: "no exception" is not a receipt. A schedule or an upload is
         # confirmed only with the provider's valid identifier of what it
         # created; without one the event stays 'unknown' (what arrived is
@@ -503,6 +542,41 @@ def uncertain_effects(store, proposal_id):
         out.append((r['action'],r['operation'],ev))
     return out
 
+def cancellation_unresolved(store, schedule_id):
+    """Read-only (R3-01): True when a cancellation of calendar entry
+    `schedule_id` (any proposal) was attempted and its outcome is still open -
+    an 'unknown' `unschedule` event that no later confirmed cancellation of the
+    same id supersedes, and whose recorded failure does not PROVE nothing was
+    cancelled (a decisive refusal, a connection never made). An ambiguous
+    answer, a lost answer, a crash or a process that died mid-call all count.
+    Such an entry is never sent a cancellation again and never inferred off;
+    an operator reconciles it against Garmin."""
+    try:
+        sid=int(schedule_id)
+    except (TypeError,ValueError):
+        return False
+    with store._conn() as c:
+        if not c.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                         "AND name='writer_events'").fetchone():
+            return False
+        rows=list(c.execute("SELECT seq,outcome,evidence FROM writer_events "
+                            "WHERE operation='unschedule' ORDER BY seq"))
+    open_=False
+    for r in rows:
+        try:
+            ev=json.loads(r['evidence'] or '{}')
+        except ValueError:
+            ev={}
+        if not isinstance(ev,dict) or ev.get('schedule_id')!=sid:
+            continue
+        if r['outcome']=='confirmed':
+            open_=False
+        elif r['outcome']=='unknown':
+            f=ev.get('failure')
+            if not (isinstance(f,dict) and f.get('nothing_sent') is True):
+                open_=True
+    return open_
+
 def removable(store, schedule_id, workout_id):
     """Read-only, for PROPOSING a removal: True only for an entry the native
     writer itself placed - durable ownership of the workout plus a confirmed
@@ -526,6 +600,11 @@ def removable(store, schedule_id, workout_id):
 def owner_target(client,schedule_id):
     store,pid,_,_,today=_current_permit('native cancellation bypass')
     from . import plan,garmin
+    # R3-01: no blind retry. A cancellation of this entry whose outcome is
+    # still open is not sent again - before any read, nothing is sent.
+    if cancellation_unresolved(store,schedule_id):
+        raise AmbiguousOutcome('an earlier cancellation of this calendar entry has an unknown '
+                               'outcome; not sent again - operator reconciliation required')
     p=plan.read(pid,store)
     expected={int(i['schedule_id']):i.get('workout_id') for i in p['items'] if i.get('schedule_id')}
     expected.update({int(r['schedule_id']):r.get('workout_id') for r in p.get('replaces',[])})
