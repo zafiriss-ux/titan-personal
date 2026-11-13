@@ -416,10 +416,14 @@ class App:
         # An entry taken off IS a change on Garmin: a move whose upload failed
         # after the old day came off is not "Not applied" (review).
         taken = any(r.get("removed") for r in result.get("replaces") or [])
+        # R3 review F2: a removal whose answer is unsettled may have happened -
+        # never "nothing was changed", never ok.
+        unsure = any(r.get("removed") is None and (r.get("unclear") or r.get("cancel_unresolved"))
+                     for r in result.get("replaces") or [])
         if result.get("error"):
-            if pending == 0 and result.get("items") and not taken:   # nothing left - a second click
+            if pending == 0 and result.get("items") and not taken and not unsure:  # a second click
                 return {"error": result["error"], "proposal": result}, 409
-            if not written and not taken:                # nothing was changed at all
+            if not written and not taken and not unsure:  # nothing was changed at all
                 return {"error": result["error"], "proposal": result}, 502
             # ...otherwise sessions DID go up and some did not: that is a 200
             # with an honest `pending`, not an error the click can act on.
@@ -429,7 +433,7 @@ class App:
         # the middle reported itself as done.
         # The same view the page draws a proposal from, so an open panel shows
         # what the apply did - also a day taken off and its undo (round 2).
-        return {"ok": pending == 0 and not plan.retry_of(result), "pending": pending,
+        return {"ok": pending == 0 and not plan.retry_of(result) and not unsure, "pending": pending,
                 "error": result.get("error"), "result": plan.describe_result(result),
                 "proposal": {**_proposal_view(result), "workouts": written, "pending": pending}}, 200
 

@@ -557,3 +557,116 @@ def test_an_entry_gone_without_any_cancellation_sent_is_not_this_apps_removal(st
     undo = owner_undo(store, fake, pid, today=today)
     assert _calls(fake, "restore") == 0 and _on_day(fake, day) == [], undo
     assert undo["restored"] == [] and undo["status"] == "undone", undo
+
+
+# ── R3 review F1: a CONFIRMED cancellation survives a crash before the save ─
+
+def test_apply_crash_after_a_confirmed_cancellation_is_replayed_from_the_ledger(
+        store, today, monkeypatch):
+    fake = _Cancel()
+    day, w1, sid1, pid = _replacing(store, today, fake, change=False)
+    real = plan._after_removal
+
+    def die(*a, **k):
+        raise _Crash()
+    monkeypatch.setattr(plan, "_after_removal", die)
+    with pytest.raises(_Crash):
+        owner_apply(store, fake, pid, today=today)
+    monkeypatch.setattr(plan, "_after_removal", real)
+    assert _on_day(fake, day) == [] and [e["outcome"] for e in _events(store, pid)] == ["confirmed"]
+    fresh = Store(store.path)
+    r = plan.read(pid, fresh)["replaces"][0]
+    assert r["removed"] is True and not r.get("cancel_unresolved"), r
+    assert {w["workout_id"]: w["schedule_id"] for w in fresh.own_workouts()}[w1] is None
+    assert plan.read(pid, fresh)["replaces"][0] == r, "idempotent"
+    fresh.reap_stale_claims(minutes=-1)
+    out = owner_apply(fresh, fake, pid, today=today)
+    assert _calls(fake, "cancel") == 1, "never sent again"
+    assert not any("still on the calendar" in w for w in out["warnings"]), out["warnings"]
+    new = out["items"][0]["workout_id"]
+    assert out["status"] == "applied" and _on_day(fake, day) == [new], out
+    undo = owner_undo(fresh, fake, pid, today=today)
+    assert undo["status"] == "undone" and _on_day(fake, day) == [w1], undo
+    # A later state is never overridden: the entry is back under a new id.
+    r = plan.read(pid, fresh)["replaces"][0]
+    assert r["restored"] is True and r["removed"] is None and r["schedule_id"] != sid1, r
+
+
+def test_undo_crash_after_a_confirmed_cancellation_is_replayed_from_the_ledger(
+        store, today, monkeypatch):
+    fake = _Cancel()
+    day, w1, pid, new, sid = _applied_change(store, today, fake)
+    real = Store.record_workout
+
+    def die(self, wid, **kw):
+        if kw.get("schedule_id", 1) is None and int(wid) == int(new):
+            raise _Crash()
+        return real(self, wid, **kw)
+    monkeypatch.setattr(Store, "record_workout", die)
+    with pytest.raises(_Crash):
+        owner_undo(store, fake, pid, today=today)
+    monkeypatch.setattr(Store, "record_workout", real)
+    assert _on_day(fake, day) == []
+    fresh = Store(store.path)
+    p = plan.read(pid, fresh)
+    assert p["items"][0]["schedule_id"] is None, p["items"][0]
+    assert (plan.SCHEDULE_CLAIM_BASE - 0) not in _claims(fresh, pid), "claim released"
+    out = owner_undo(fresh, fake, pid, today=today)
+    assert _calls(fake, "cancel") == 1, "never sent again"
+    assert not any("could not take it off" in w for w in out["warnings"]), out["warnings"]
+    assert out["status"] == "undone" and _on_day(fake, day) == [w1], out
+
+
+def test_an_unconfirmed_cancellation_is_never_replayed(store, today):
+    fake = _Cancel()
+    day, w1, sid1, pid = _replacing(store, today, fake, change=False)
+    fake.data.update(mode="remove", answer={"status": "unknown"})
+    owner_apply(store, fake, pid, today=today)
+    r = plan.read(pid, Store(store.path))["replaces"][0]
+    assert r["removed"] is None and r["cancel_unresolved"] is True
+
+
+# ── R3 review F2/F3/Q9: what the athlete is told ────────────────────────────
+
+@pytest.mark.parametrize("answer", [None, 1, {"status": "unknown"}], ids=repr)
+def test_removal_only_unsettled_is_never_said_as_nothing(store, today, monkeypatch, answer):
+    from runspector.web import server
+
+    fake = _Cancel()
+    day, w1, sid1 = _place(store, today, fake, 2)
+    p = plan.propose_change(store, [{"schedule_id": sid1, "action": "remove"}], today=today)
+    fake.data.update(mode="remove", answer=answer)
+    monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    monkeypatch.setattr(plan.paths, "today", lambda: today)
+    app = server.App.__new__(server.App)
+    app.store, app.demo, app.token = store, False, "test-owner-session"
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
+    assert code == 200 and out["ok"] is False, (code, out)
+    assert "nothing" not in out["error"] and "unclear whether it came off" in out["error"], out
+    assert out["proposal"]["uncertain_days"] == [day.isoformat()]
+
+
+def test_undo_never_tells_the_athlete_to_remove_the_session_it_keeps(store, today):
+    fake = _Cancel()
+    day, w1, sid1, pid = _replacing(store, today, fake, change=True)
+    fake.data.update(mode="keep", answer=None)
+    owner_apply(store, fake, pid, today=today)
+    out = owner_undo(store, fake, pid, today=today)
+    assert out.get("status") != "undone" and out["uncertain_days"] == [day.isoformat()]
+    assert out["uncertain_cancel_days"] == [day.isoformat()] and out["uncertain_place_days"] == []
+    text = out["error"] + plan.describe_undo(out)
+    assert "take it off" not in text and "do not remove it" in text, text
+    assert _on_day(fake, day) == [w1]
+
+
+def test_undo_of_a_placed_session_still_says_take_it_off_and_not_answer_lost(store, today):
+    """A placement whose cancellation is unsettled still asks the athlete to
+    take it off; a declined one is never called a lost answer (Q9)."""
+    fake = _Cancel()
+    day, w1, pid, new, sid = _applied_change(store, today, fake)
+    fake.data.update(mode="keep", answer=False)
+    out = owner_undo(store, fake, pid, today=today)
+    assert not any("answer was lost" in w for w in out["warnings"]), out["warnings"]
+    assert out["uncertain_place_days"] == [day.isoformat()] and out["uncertain_cancel_days"] == []
+    assert "take it off there" in plan.describe_undo(out)
+    assert _on_day(fake, day) == [new]

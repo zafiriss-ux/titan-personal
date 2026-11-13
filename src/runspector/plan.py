@@ -422,6 +422,8 @@ def _reconcile(store: Store, p: dict) -> dict:
         # would hand the stale one back from the file.
         if it.get("workout_id") in scheduled:
             it["schedule_id"] = scheduled[it["workout_id"]]
+    if p.get("id"):
+        _replay_confirmed_cancellations(store, p)
     if p.get("undone_at"):
         # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
         # or entries say afterwards makes the proposal executable again.
@@ -465,6 +467,69 @@ def _reconcile(store: Store, p: dict) -> dict:
         # day is `pending_of`, and the card reads both.
         p["status"] = "applied"
     return p
+
+
+def _confirmed_cancellations(store: Store, proposal_id: str) -> list[tuple[str, int, int]]:
+    """`(action, schedule id, workout id)` of every CONFIRMED `unschedule`
+    writer event of this proposal, in ledger order. Read-only."""
+    with store._conn() as c:
+        if not c.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                         "AND name='writer_events'").fetchone():
+            return []
+        rows = list(c.execute("SELECT action, evidence FROM writer_events WHERE proposal=? AND "
+                              "operation='unschedule' AND outcome='confirmed' ORDER BY seq",
+                              (proposal_id,)))
+    out = []
+    for r in rows:
+        try:
+            ev = json.loads(r["evidence"] or "{}")
+            out.append((r["action"], int(ev["schedule_id"]), int(ev["workout_id"])))
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
+
+
+def _replay_confirmed_cancellations(store: Store, p: dict) -> None:
+    """R3 review F1: a cancellation the ledger CONFIRMED is a fact, also when
+    the process died before the proposal file recorded it. Ledger proof only,
+    never a calendar read, never a provider call. Matched on the schedule id
+    AND the workout id, so a later state (an entry put back under a new
+    schedule id, a session scheduled again) is never overridden. Idempotent.
+
+    - apply: the replaces entry is removed (and the app's record of where its
+      workout sits follows, as `_after_removal` does);
+    - undo: the session's calendar id is cleared and its scheduling claim
+      released, as the undo loop does."""
+    events = _confirmed_cancellations(store, p["id"])
+    if not events:
+        return
+    for action, sid, wid in events:
+        if action == "apply":
+            for r in p.get("replaces") or []:
+                if r.get("removed") is True or r.get("restored"):
+                    continue
+                try:
+                    match = int(r["schedule_id"]) == sid and int(r.get("workout_id")) == wid
+                except (KeyError, TypeError, ValueError):
+                    match = False
+                if match:
+                    r.update(removed=True, restored=None)
+                    r.pop("unclear", None)
+                    r.pop("cancel_unresolved", None)
+                    try:
+                        store.set_workout_schedule(wid, None, None, only_if=sid)
+                    except Exception as exc:  # noqa: BLE001 — Garmin is right; the record lags
+                        log.warning("replaying removal of %s: record not updated: %r", sid, exc)
+        elif action == "undo":
+            for idx, it in enumerate(p.get("items") or []):
+                if it.get("schedule_id") == sid and it.get("workout_id") == wid:
+                    it["schedule_id"] = None
+                    it["pushed"] = None
+                    try:
+                        store.set_workout_schedule(wid, None, None, only_if=sid)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("replaying undo of %s: record not updated: %r", sid, exc)
+                    store.release_schedule_claim(p["id"], idx)
 
 
 def _finish(store: Store, proposal_id: str, local: dict, warnings: list[str]) -> dict:
@@ -1686,7 +1751,16 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
 
     # A change that only takes sessions off has done nothing when none came
     # off: say so, never a quiet success.
-    if not p["items"] and not any(r.get("removed") for r in p.get("replaces") or []):
+    unsure_off = [r for r in p.get("replaces") or []
+                  if r.get("removed") is None and (r.get("unclear") or r.get("cancel_unresolved"))]
+    if not p["items"] and unsure_off and not any(r.get("removed") for r in p.get("replaces") or []):
+        # R3 review F2: an unsettled cancellation is not "nothing": it may
+        # have come off. Never said as a no-op.
+        failed_first = ("not complete - unclear whether it came off the calendar (Garmin did not "
+                        "confirm): " + "; ".join(f"\"{r.get('title')}\" on {r.get('day')}"
+                                                 for r in unsure_off)
+                        + " - check Garmin Connect")
+    elif not p["items"] and not any(r.get("removed") for r in p.get("replaces") or []):
         failed_first = "nothing was taken off the calendar: " + (
             "; ".join(w for w in warnings if w.startswith(("did NOT", "could not", "unclear")))
             or "; ".join(f"\"{r.get('title')}\" on {r.get('day')} stays" for r in p.get("replaces") or [])
@@ -1802,11 +1876,18 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         # R1-01A review C/D: the same uncertainty the card and the route see.
         days = _uncertain_days(store, proposal_id, p)
         if days:
-            return {**p, "uncertain_days": days,
-                    "error": (f"nothing of this proposal is confirmed on the calendar, but "
-                              f"{', '.join(days)} may still hold a session of it - the answer "
-                              f"from Garmin was lost. Check Garmin Connect and take it off "
-                              f"there if it is; this undo is not complete")}
+            place, off = _uncertain_split(store, proposal_id, p)
+            said = []
+            if place:
+                said.append(f"{', '.join(place)} may still hold a session of it - Garmin did not "
+                            f"confirm the outcome. Check Garmin Connect and take it off there if "
+                            f"it is")
+            if off:
+                said.append(_OFF_WORDS.format(days=", ".join(off)))
+            return {**p, "uncertain_days": days, "uncertain_place_days": place,
+                    "uncertain_cancel_days": off,
+                    "error": ("nothing of this proposal is confirmed on the calendar; "
+                              + "; ".join(said) + "; this undo is not complete")}
         return {**p, "error": ("nothing of this proposal is on the calendar"
                                + (" any more" if p.get("status") == "applied" else ""))}
     if placed and not garmin.can_cancel_safely(type(client)):
@@ -1921,9 +2002,11 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # a Garmin write of this proposal whose outcome is unknown means a day may
     # still hold a session. Said plainly; the undo is not complete.
     uncertain_days = _uncertain_days(store, proposal_id, p)
-    warnings += [f"{d}: may still hold a session of this proposal - Garmin's answer was lost. "
-                 f"Check that day in Garmin Connect and take it off there if it is; this undo "
-                 f"is not complete" for d in uncertain_days]
+    place_days, off_days = _uncertain_split(store, proposal_id, p)
+    warnings += [f"{d}: may still hold a session of this proposal - Garmin did not confirm the "
+                 f"outcome. Check that day in Garmin Connect and take it off there if it is; this "
+                 f"undo is not complete" for d in place_days]
+    warnings += [_OFF_WORDS.format(days=d) + "; this undo is not complete" for d in off_days]
     out = _finish(store, proposal_id, p, warnings)
     # R1-01A D4: "undone" only for a confirmed, complete undo: every placed
     # session taken off and every entry the change took off put back. A
@@ -1933,6 +2016,7 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         and not uncertain_days
     if uncertain_days:
         out["uncertain_days"] = uncertain_days
+        out["uncertain_place_days"], out["uncertain_cancel_days"] = place_days, off_days
     if complete and out.get("id"):
         out["undone_at"] = _now().isoformat(timespec="seconds")
         out["status"] = "undone"
@@ -1957,7 +2041,22 @@ def _uncertain_items(store: Store, proposal_id: str, p: dict) -> list[dict]:
     return out
 
 
-def _uncertain_days(store: Store, proposal_id: str, p: dict) -> list[str]:
+#: R3 review F3: a day whose ENTRY THE CHANGE REPLACED may or may not have come
+#: off. That is the athlete's own earlier session - never "take it off".
+_OFF_WORDS = ("{days}: not confirmed whether your earlier session came off - check Garmin "
+              "Connect; do not remove it")
+
+
+def _uncertain_split(store: Store, proposal_id: str, p: dict) -> tuple[list[str], list[str]]:
+    """`_uncertain_days` told apart (R3 review F3): (days that may hold a
+    session of this proposal, days whose replaced entry's cancellation by an
+    apply is unsettled). A day may be in both."""
+    return (_uncertain_days(store, proposal_id, p, cancels=False),
+            _uncertain_days(store, proposal_id, p, cancels=True))
+
+
+def _uncertain_days(store: Store, proposal_id: str, p: dict, *,
+                    cancels: bool | None = None) -> list[str]:
     """The days on which `p` may still hold a session, or may have changed the
     calendar, unseen: uncertain items, uncertain claims and Garmin writes of
     this proposal with no confirmed outcome (`writer_events`). Read-only;
@@ -1965,12 +2064,17 @@ def _uncertain_days(store: Store, proposal_id: str, p: dict) -> list[str]:
     items, replaces = p.get("items") or [], p.get("replaces") or []
     by_wid = {it.get("workout_id"): it.get("day") for it in items if it.get("workout_id")}
     by_wid.update({r.get("workout_id"): r.get("day") for r in replaces if r.get("workout_id")})
-    days = [it.get("day") for it in _uncertain_items(store, proposal_id, p)]
-    for idx in store.uncertain_claims(proposal_id):
-        if idx in (REPLACES_CLAIM_INDEX, RESTORE_CLAIM_INDEX):
-            days += [r.get("day") for r in replaces]
-    for _action, _op, ev in _write_guard.uncertain_effects(store, proposal_id):
-        days.append(ev.get("day") or by_wid.get(ev.get("workout_id")))
+    # `cancels`: None = every uncertainty; True = only an apply's unsettled
+    # cancellation of a replaced entry; False = everything else (R3 review F3).
+    days = [] if cancels else [it.get("day") for it in _uncertain_items(store, proposal_id, p)]
+    if not cancels:
+        for idx in store.uncertain_claims(proposal_id):
+            if idx in (REPLACES_CLAIM_INDEX, RESTORE_CLAIM_INDEX):
+                days += [r.get("day") for r in replaces]
+    for action, op, ev in _write_guard.uncertain_effects(store, proposal_id):
+        is_off = action == "apply" and op == "unschedule"
+        if cancels is None or cancels == is_off:
+            days.append(ev.get("day") or by_wid.get(ev.get("workout_id")))
     named = sorted({str(d) for d in days if d})
     return named + (["a day of this proposal"] if any(not d for d in days) and not named else [])
 
@@ -2094,9 +2198,18 @@ def describe_undo(p: dict) -> str:
              f"library." if n else "Nothing was taken off the calendar."]
     if p.get("uncertain_days"):
         # R1-01A audit P1-01: never described as complete while a day may
-        # still hold a session the app cannot account for.
-        lines.append(f"NOT complete: {', '.join(p['uncertain_days'])} may still hold a session "
-                     f"of this change - check Garmin Connect and take it off there if it is.")
+        # still hold a session the app cannot account for. R3 review F3: a
+        # replaced entry whose cancellation is unsettled is the athlete's own
+        # session - never "take it off".
+        place = p.get("uncertain_place_days")
+        off = p.get("uncertain_cancel_days") or []
+        if place is None:
+            place = [d for d in p["uncertain_days"] if d not in off]
+        if place:
+            lines.append(f"NOT complete: {', '.join(place)} may still hold a session of this "
+                         f"change - check Garmin Connect and take it off there if it is.")
+        if off:
+            lines.append("NOT complete: " + _OFF_WORDS.format(days=", ".join(off)) + ".")
     if p.get("status") == "undone":
         lines.append("This change is undone and closed. To have it again, ask for it again: "
                      "that makes a new proposal for you to approve.")
