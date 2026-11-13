@@ -1652,7 +1652,19 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     placed = [it for it in p["items"] if it.get("schedule_id")]
     to_restore = [r for r in p.get("replaces", []) if r.get("removed") and not r.get("restored")
                   and r.get("workout_id")]
+    # R1-01A audit P1-01: a session whose upload or scheduling answer was lost
+    # may be on the calendar. It is not taken off here (no read-then-delete,
+    # no retry), its claim is kept, and the undo is not complete while it
+    # stands.
+    unsure_items = _uncertain_items(store, proposal_id, p)
     if not placed and not to_restore:
+        if unsure_items:
+            days = _uncertain_days(store, proposal_id, p)
+            return {**p, "uncertain_days": days,
+                    "error": (f"nothing of this proposal is confirmed on the calendar, but "
+                              f"{', '.join(days)} may still hold a session of it - the answer "
+                              f"from Garmin was lost. Check Garmin Connect and take it off "
+                              f"there if it is; this undo is not complete")}
         return {**p, "error": ("nothing of this proposal is on the calendar"
                                + (" any more" if p.get("status") == "applied" else ""))}
     if placed and not garmin.can_cancel_safely(type(client)):
@@ -1660,6 +1672,17 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         # cancellation. Refused whole and up front - nothing is half undone.
         return {**p, "error": f"{garmin.CANNOT_CANCEL}. Take it off in Garmin Connect yourself; "
                               f"this change stays as it is"}
+    # R1-01A audit P1-02: what would be put back must be allowed by today's
+    # native decision and check-in - asked BEFORE anything is taken off, with
+    # the same per-session check the schedule effect makes. Refused whole: the
+    # replacement stays, nothing on Garmin changes.
+    live = [r for r in to_restore if str(r.get("day") or "") >= anchor.isoformat()]
+    why = _write_guard.restore_refusal(store, p, live, today=anchor) if live else None
+    if why:
+        return {**p, "error": ("undo refused, nothing was changed: putting back "
+                               + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}" for r in live)
+                               + f" is not allowed now ({why}). The current session stays on "
+                                 f"your calendar")}
     wanted_restore = len(to_restore)
 
     ours = {w["workout_id"] for w in store.own_workouts() if w["workout_id"]}
@@ -1699,11 +1722,14 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # A change put back only whole: when the session that took the old day's
     # place was moved on by a later change, had its day, or would not come
     # off, putting the old day back makes the week hold it twice (iter).
-    if p.get("change") and to_restore:
+    # R1-01A audit P1-03: for EVERY proposal with something to put back, not
+    # only a "change" - a plain swap (`propose(..., replaces=...)`) put the old
+    # session back beside a new one that would not come off.
+    if to_restore:
         moved_on = [it for it in p["items"] if it.get("taken_off_by")]
         # Placed as far as anyone knows: a lost answer may mean it is on the
         # calendar (round 2: undo put Saturday back beside Friday).
-        unsure = [it for it in p["items"] if it.get("schedule_unknown") or it.get("upload_unknown")]
+        unsure = unsure_items
         if moved_on or unsure or removed < len(placed):
             why = ("a later change moved it on - undo that one first" if moved_on
                    else "the session that took its place may be on your calendar - look there "
@@ -1722,12 +1748,22 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"calendar mirror not refreshed ({type(exc).__name__})")
 
+    # R1-01A audit P1-01: after this undo's own effects - an item, a claim or
+    # a Garmin write of this proposal whose outcome is unknown means a day may
+    # still hold a session. Said plainly; the undo is not complete.
+    uncertain_days = _uncertain_days(store, proposal_id, p)
+    warnings += [f"{d}: may still hold a session of this proposal - Garmin's answer was lost. "
+                 f"Check that day in Garmin Connect and take it off there if it is; this undo "
+                 f"is not complete" for d in uncertain_days]
     out = _finish(store, proposal_id, p, warnings)
     # R1-01A D4: "undone" only for a confirmed, complete undo: every placed
     # session taken off and every entry the change took off put back. A
     # partial, refused or unclear undo stays as it was ("applied").
     complete = removed == len(placed) and len(restored) == wanted_restore \
-        and not any(r.get("restored") == "unknown" for r in out.get("replaces") or [])
+        and not any(r.get("restored") == "unknown" for r in out.get("replaces") or []) \
+        and not uncertain_days
+    if uncertain_days:
+        out["uncertain_days"] = uncertain_days
     if complete and out.get("id"):
         out["undone_at"] = _now().isoformat(timespec="seconds")
         out["status"] = "undone"
@@ -1735,6 +1771,39 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     out["undone"] = removed
     out["restored"] = restored
     return out
+
+
+def _uncertain_items(store: Store, proposal_id: str, p: dict) -> list[dict]:
+    """Sessions of `p` that may be on the calendar without the app knowing:
+    an upload or scheduling answer was lost (the item's flag, or its claim
+    still `sending`/`unknown`). Not those confirmed placed (R1-01A audit P1-01)."""
+    claims = set(store.uncertain_claims(proposal_id))
+    out = []
+    for idx, it in enumerate(p.get("items") or []):
+        if it.get("schedule_id"):
+            continue
+        if it.get("schedule_unknown") or it.get("upload_unknown") \
+                or idx in claims or (SCHEDULE_CLAIM_BASE - idx) in claims:
+            out.append(it)
+    return out
+
+
+def _uncertain_days(store: Store, proposal_id: str, p: dict) -> list[str]:
+    """The days on which `p` may still hold a session, or may have changed the
+    calendar, unseen: uncertain items, uncertain claims and Garmin writes of
+    this proposal with no confirmed outcome (`writer_events`). Read-only;
+    nothing is resolved or retried (R1-01A audit P1-01)."""
+    items, replaces = p.get("items") or [], p.get("replaces") or []
+    by_wid = {it.get("workout_id"): it.get("day") for it in items if it.get("workout_id")}
+    by_wid.update({r.get("workout_id"): r.get("day") for r in replaces if r.get("workout_id")})
+    days = [it.get("day") for it in _uncertain_items(store, proposal_id, p)]
+    for idx in store.uncertain_claims(proposal_id):
+        if idx in (REPLACES_CLAIM_INDEX, RESTORE_CLAIM_INDEX):
+            days += [r.get("day") for r in replaces]
+    for _op, ev in _write_guard.uncertain_effects(store, proposal_id):
+        days.append(ev.get("day") or by_wid.get(ev.get("workout_id")))
+    named = sorted({str(d) for d in days if d})
+    return named + (["a day of this proposal"] if any(not d for d in days) and not named else [])
 
 
 def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], anchor: date,
@@ -1792,6 +1861,11 @@ def describe_undo(p: dict) -> str:
     n = p.get("undone", 0)
     lines = [f"Taken off the calendar: {n} session(s). The workout(s) stay in your Garmin "
              f"library." if n else "Nothing was taken off the calendar."]
+    if p.get("uncertain_days"):
+        # R1-01A audit P1-01: never described as complete while a day may
+        # still hold a session the app cannot account for.
+        lines.append(f"NOT complete: {', '.join(p['uncertain_days'])} may still hold a session "
+                     f"of this change - check Garmin Connect and take it off there if it is.")
     if p.get("status") == "undone":
         lines.append("This change is undone and closed. To have it again, ask for it again: "
                      "that makes a new proposal for you to approve.")

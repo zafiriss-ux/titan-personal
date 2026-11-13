@@ -277,7 +277,26 @@ def seal(store, proposal):
                                'digest':_hash(intent(proposal)),'policy':row['policy']}
         return proposal
 
-def _validate(store, p, action, *, today):
+def _check_sessions(store, sessions, *, today):
+    """The native decision and check-in, asked for each session that is about
+    to be written: `sessions` is (day, kind) pairs. The one per-session check
+    of the writer - the items of an apply and the workout an undo puts back
+    both go through it (R1-01A audit P1-02). A pair with no day or no kind is
+    refused: a session whose kind is unknown cannot be shown to be allowed."""
+    from . import snapshot,logic,planning
+    if not store.get_day(today): raise Denied('missing or stale current athlete evidence')
+    snap=snapshot.assemble(store,today=today)
+    decision=(snap.get('decision_today') or {}).get('decision')
+    if decision not in ('hard','easy'): raise Denied('native authority does not permit running')
+    said=snapshot.check_in_state(store,today)
+    for day,kind in sessions:
+        if not day or not kind: raise Denied('session identity or kind unknown')
+        hard=kind in planning.HARD_KINDS
+        if logic.check_in_blocks(said,today,date.fromisoformat(str(day)),hard=hard):
+            raise Denied('current check-in veto')
+        if str(day)==str(today) and hard and decision!='hard':raise Denied('native authority permits easy only')
+
+def _validate(store, p, action, *, today, sessions=None):
     row=current(store,today=today)
     a=p.get('authority') or {}
     if (action=='apply' and a.get('revision')!=row['revision']) or a.get('epoch')!=row['epoch'] or a.get('policy')!=row['policy']:
@@ -286,18 +305,36 @@ def _validate(store, p, action, *, today):
         raise Denied('proposal was undone and is closed')
     if a.get('digest')!=_hash(intent(p)): raise Denied('executable proposal content changed')
     if action=='apply':
-        from . import snapshot,logic,planning
-        if not store.get_day(today): raise Denied('missing or stale current athlete evidence')
-        snap=snapshot.assemble(store,today=today)
-        decision=(snap.get('decision_today') or {}).get('decision')
-        if decision not in ('hard','easy'): raise Denied('native authority does not permit running')
-        said=snapshot.check_in_state(store,today)
-        for it in p['items']:
-            hard=it['spec']['kind'] in planning.HARD_KINDS
-            if logic.check_in_blocks(said,today,date.fromisoformat(it['day']),hard=hard):
-                raise Denied('current check-in veto')
-            if it['day']==str(today) and hard and decision!='hard':raise Denied('native authority permits easy only')
+        _check_sessions(store,[(it['day'],it['spec']['kind']) for it in p['items']]
+                        if sessions is None else sessions,today=today)
     return row
+
+def _restored_session(store, p, workout_id, day):
+    """(day, kind) of the workout an undo puts back, from the proposal's own
+    `replaces` entry for it and the workout's durable record - never from the
+    replacement items. Unknown identity or kind: Denied (R1-01A audit P1-02)."""
+    try:wid=int(workout_id)
+    except (TypeError,ValueError):raise Denied('restored workout identity unknown') from None
+    entries=[r for r in p.get('replaces') or [] if r.get('workout_id')==wid]
+    if len(entries)!=1 or not entries[0].get('day') or (day is not None and str(day)!=str(entries[0]['day'])):
+        raise Denied('restored workout is not an entry this proposal replaced')
+    if wid not in {w['workout_id'] for w in store.own_workouts()}:
+        raise Denied('restored workout has no durable record')
+    kind=(store.workout_specs().get(wid) or {}).get('kind')
+    if not kind: raise Denied('restored workout kind unknown')
+    return (entries[0]['day'],kind)
+
+def restore_refusal(store, p, entries, *, today):
+    """Read-only, for undo BEFORE anything is taken off: why the native
+    decision and check-in would refuse putting `entries` (replaces entries)
+    back now, or None. Creates no effect and grants nothing; the schedule
+    effect checks the same thing again (R1-01A audit P1-02)."""
+    try:
+        _check_sessions(store,[_restored_session(store,p,r.get('workout_id'),r.get('day'))
+                               for r in entries],today=today)
+    except Denied as exc:
+        return str(exc)
+    return None
 
 def authorize(store, proposal_id, *, principal, action, revision, epoch, digest):
     from . import plan
@@ -352,7 +389,14 @@ def effect(operation, evidence=None):
     if action=='undo' and operation in ('upload','schedule','device_push_request'):
         # Undo may also restore a replaced session. A cancellation approval is
         # not permission to reintroduce an old hard prescription after illness.
-        _validate(store,p,'apply',today=today)
+        # R1-01A audit P1-02: checked against the workout ACTUALLY put back
+        # (its replaces entry and durable record), not the replacement items
+        # that are coming off. Anything an undo writes that is not such a
+        # restoration has no identity here and is refused.
+        if operation!='schedule':raise Denied('undo writes nothing but a restoration')
+        ev=evidence or {}
+        _validate(store,p,'apply',today=today,
+                  sessions=[_restored_session(store,p,ev.get('workout_id'),ev.get('day'))])
     if grant['revision']!=row['revision'] or grant['digest']!=_hash(intent(p)):
         raise Denied('approval invalidated before external effect')
     seq=row['highwater']+1
@@ -373,6 +417,22 @@ def effect(operation, evidence=None):
             if operation=='unschedule':
                 c.execute("UPDATE writer_reconciliation SET state='Connect cancelled; device receipt unknown' WHERE workout_id=?",
                           ((evidence or {}).get('workout_id'),))
+
+def uncertain_effects(store, proposal_id):
+    """Read-only: the effects of this proposal whose outcome was never
+    confirmed (`writer_events.outcome='unknown'`), as (operation, evidence).
+    Nothing is resolved or retried here (R1-01A audit P1-01)."""
+    with store._conn() as c:
+        if not c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='writer_events'").fetchone():
+            return []
+        rows=list(c.execute("SELECT operation,evidence FROM writer_events WHERE proposal=? AND outcome='unknown' ORDER BY seq",
+                            (proposal_id,)))
+    out=[]
+    for r in rows:
+        try:ev=json.loads(r['evidence'] or '{}')
+        except ValueError:ev={}
+        out.append((r['operation'],ev if isinstance(ev,dict) else {}))
+    return out
 
 def removable(store, schedule_id, workout_id):
     """Read-only, for PROPOSING a removal: True only for an entry the native

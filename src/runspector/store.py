@@ -1102,6 +1102,17 @@ class Store:
                          "AND workout_id IS NULL AND claimed_at < ?", (cutoff,))
             return cur.rowcount
 
+    def uncertain_claims(self, proposal_id: str) -> list[int]:
+        """Claim indices of ONE proposal whose request went out and never got
+        a proving answer (`sending` or `unknown`): steps that may have happened
+        on Garmin. Read-only (R1-01A audit P1-01: an undo is not complete
+        while one of these stands)."""
+        with self._conn() as conn:
+            return [r["item_index"] for r in conn.execute(
+                "SELECT item_index FROM proposal_items WHERE proposal_id = ? "
+                "AND state IN ('sending', 'unknown') ORDER BY item_index",
+                (str(proposal_id),))]
+
     def unresolved_claims(self) -> list[dict]:
         """Sessions whose upload never gave an answer - for `runspector doctor`.
         Each one is a question only the athlete's Garmin library can settle."""
