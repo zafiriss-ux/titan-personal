@@ -1598,6 +1598,7 @@ _CLIENT_CALL = {
     "/api/cards/<id>/delete": "POST",
     "/api/cards/<id>/evidence": "GET",  # what the coach looked at for a card
     "/api/plan/apply": "POST",          # the one write to Garmin, behind a click
+    "/api/plan/authorize": "POST",      # R1-01A: the owner's approval before that click
 }
 
 
@@ -1665,6 +1666,11 @@ def test_the_page_and_the_server_agree_on_every_api_route(live):
         assert status != 404, (
             f"{method} {path} is not served: the page calls it and the server "
             f"does not answer it.\n{body[:200]!r}")
+        if template == "/api/plan/authorize":
+            # R1-01A: served, and an owner approval needs a signed-in owner -
+            # this server runs without a session token, so it must refuse.
+            assert status == 403 and b"authenticated owner token required" in body, body[:200]
+            continue
         assert status != 403, f"{method} {path} was refused - fix the test, not the route"
 
 

@@ -1,0 +1,112 @@
+# Upstream tests whose expectations the hardening patch changes (R1-01A)
+
+The hardening patch (`fa5c8380…fac1`) puts every write to Garmin behind an
+owner approval (`src/runspector/write_guard.py`). 82 upstream tests failed with
+it applied. This file lists the tests whose **assertions** were changed because
+the patch changes the behaviour on purpose. Every other failing test was
+migrated with its assertions kept (see "Migrations" below).
+
+Rules followed:
+- No test deleted, skipped, xfailed or added to `TITAN_NOT_RUN.txt`.
+- No auto-approval: every approval goes through `write_guard.authorize`, or
+  `POST /api/plan/authorize`, as the owner.
+- A changed test keeps the safety assertion it was written for (nothing written
+  to a past day, never two sessions on one day, nothing removed that should
+  stay), and asserts the refusal explicitly.
+- Each changed test carries the marker `R1-01A BC-n` at the change.
+
+Items marked **review question** are behaviour the patch introduces that a
+reviewer and the Owner should accept or reject. They are not settled here.
+
+## BC-1: the app removes only what it placed itself
+
+`write_guard.owner_target` refuses to cancel a calendar entry unless the app
+owns the workout **and** holds a confirmed schedule receipt for exactly that
+calendar id. Upstream could take off or replace any entry the athlete had,
+including Garmin Coach runs and copies the athlete made in Connect.
+
+New in this branch: a proposal that names such an entry is refused when it is
+filed (`plan._refuse_unless_removable`, `write_guard.removable`, read-only).
+Before this, the replacement session was uploaded at apply time and the old
+entry could not be removed, which left two sessions on one day.
+
+| Test | Change |
+|---|---|
+| `test_week_changes.py::test_what_cannot_be_changed_says_why` | Replacing a foreign entry is refused, with the reason |
+| `test_week_changes.py::test_a_second_copy_taken_off_leaves_the_first_ones_record` | Removing the athlete's own copy is refused; the original's record still stands |
+
+**Review question:** the athlete can no longer swap out a session they
+scheduled themselves through the app.
+
+## BC-2: an approval is bound to the day
+
+The evidence fingerprint that an approval is checked against includes the date
+(`write_guard._fingerprint`). So a proposal filed on one day cannot be applied
+or undone on a later day. The guard refuses it ("stale proposal …" or a refused
+undo approval), and nothing is written.
+
+| Test | Change |
+|---|---|
+| `test_tools.py::test_a_proposal_for_a_day_that_has_passed_is_not_applied` | Refused as stale. Nothing uploaded (kept) |
+| `test_tools.py::test_a_week_with_a_day_gone_by_still_writes_the_days_ahead` | The whole week is refused on its second day. Nothing uploaded |
+| `test_tools.py::test_undo_a_day_later_does_not_put_back_a_session_whose_day_has_passed` | Undo refused. The past session is not put back (kept) |
+| `test_week_changes.py::test_a_removal_applied_after_its_day_takes_nothing_off` | Refused as stale. Nothing taken off (kept), still open (kept) |
+| `test_week_changes.py::test_a_change_undone_after_its_day_leaves_that_day_alone` | Undo refused. The past day is left alone (kept) |
+| `test_week_changes.py::test_a_move_whose_new_day_passed_leaves_the_old_day_on` | Whole change refused. Both old days stay |
+| `evals/sim.py` check, and `test_simulation.py::test_the_profile_and_late_yes_expectations_can_fail` | A late yes must be refused and must write nothing |
+
+**Review question:** a week approved on Sunday cannot be finished on Monday, and
+a change cannot be undone after midnight. Both need a new proposal.
+
+## BC-3: an undone change cannot be applied again
+
+When an undo puts a removed entry back, Garmin gives it a new calendar id. The
+proposal's sealed content includes that id, so the guard refuses to apply the
+same proposal again ("executable proposal content changed").
+
+| Test | Change |
+|---|---|
+| `test_tools.py::test_a_swap_undone_and_applied_again_swaps_again` | Re-apply refused. The hard session is on the day exactly once, and no removal is claimed |
+| `test_week_changes.py::test_a_removal_undone_can_be_made_again` | Re-apply refused (409). The session is on the calendar exactly once |
+
+**Review question (UX defect candidate):** after an undo, the card still offers
+"Put on watch", and pressing it fails with a technical message. Either close the
+proposal on undo, or translate the refusal into "ask for this change again".
+
+## BC-4: concurrent applies are serialised
+
+A whole apply now runs under the database writer `flock`, so two applies cannot
+meet at the claim.
+
+| Test | Change |
+|---|---|
+| `test_tools.py::test_two_applies_at_the_same_moment_upload_the_session_once` | Both threads are released together before the apply, not at the claim. Exactly one upload, one claim and one session (kept). The loser says "already applied" or "another apply" |
+
+## Wording only
+
+| Test | Change |
+|---|---|
+| `test_tools.py::test_the_summary_drops_the_claim_whose_step_failed` (2 cases) | Expected fragments follow the patch's wording ("not pushed to the watch", "could not read back executable workout"). The forbidden affirmative claims are still asserted absent |
+
+## Migrations (assertions kept)
+
+- **Writer setup:** every test store has an owner-initialised writer (`conftest.init_writer`), with its recovery anchor outside the athlete home.
+- **Owner approvals:** `conftest.owner_apply`/`owner_undo`/`owner_tool_apply`/`owner_tool_undo`/`owner_click` get approvals only through the real authorize path. Web tests sign the owner in with a session token.
+- **Current evidence:** `conftest.seed_current_evidence` stores today's synced evidence (the patch's own fixture values) for tests that press apply or undo.
+- **Zone-seeding run:** `test_tools._seed_zones` moves its run to the previous week, because its zone-4 minutes filled this week's hard share.
+- **Placed sessions:** sessions the app placed earlier go through the guarded apply (`conftest.place_through_the_app`), so a removal has a real receipt. The ids and titles are unchanged. Read-only tests whose premise is "no watch data" keep plain records.
+- **Re-applying an uploaded workout:** resume tests carry over the workout exactly as uploaded. The patch verifies it before scheduling, so a name-only stub is refused.
+- **Unclear removals:** the network fails right after the entry comes off, not before. The patch reads the calendar before cancelling anything.
+- **FakeGarmin:**
+  - schedule ids are monotonic, because the old counter reused a live id;
+  - a documented fake-only `conditional_unschedule_workout`;
+  - optional forced ids for placement.
+- **Routes:** `/api/plan/authorize` is in the route table. Without an owner session it must answer 403 with the guard's reason.
+
+## Source fixes made while reconciling
+
+- A write-guard refusal during a removal was reported as an "unclear" network failure. It is a definite no-op and now says why (`plan._created_nothing`, `plan._why`).
+- Applying an unknown proposal id lost the list of open proposals (`plan.missing_proposal_error`).
+- `garmin.unschedule` refuses up front when the client has no conditional cancellation. Before, it recorded an "unknown" external effect first.
+- Proposals refuse to name entries the app cannot remove (BC-1).
+- The writer-lock scope fix (commit `03c5996`, `tests/test_writer_lock_scope.py`).

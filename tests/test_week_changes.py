@@ -283,10 +283,11 @@ def test_what_cannot_be_changed_says_why(store, today):
         plan.propose_change(store, [{"schedule_id": 11, "action": "remove"},
                                     {"schedule_id": 11, "action": "move",
                                      "day": (monday + timedelta(days=3)).isoformat()}], today=today)
-    # A foreign workout can be taken off, or replaced by one of the app's.
-    p = plan.propose_change(store, [{"schedule_id": 31, "action": "change", "kind": "easy",
+    # R1-01A BC-1: a foreign workout can no longer be taken off or replaced -
+    # the app removes only what it placed itself and holds a receipt for.
+    with pytest.raises(ValueError, match="not put on the calendar by this app"):
+        plan.propose_change(store, [{"schedule_id": 31, "action": "change", "kind": "easy",
                                      "minutes": 30}], today=today)
-    assert p["items"][0]["spec"]["kind"] == "easy" and p["replaces"][0]["schedule_id"] == 31
 
 
 # ── from the week strip ──────────────────────────────────────────────────────
@@ -385,7 +386,8 @@ def test_a_removal_applied_after_its_day_takes_nothing_off(store, today, monkeyp
     later = tuesday + timedelta(days=2)
     out = owner_apply(store, fake, p["id"], today=later)
     assert 12 in fake.data["schedule"], "a past day is not changed"
-    assert out.get("error") and "passed" in out["error"], out
+    # R1-01A BC-2: refused by the day-bound approval before the past-day rule.
+    assert out.get("status") == "blocked" and "stale proposal" in out["error"], out
     assert plan.read(p["id"])["status"] == "open"
 
 
@@ -470,8 +472,11 @@ def test_a_removal_undone_can_be_made_again(store, today, monkeypatch):
     assert code == 200 and out["ok"], "put back is a success"
     assert plan.read(p["id"], store)["status"] == "open", "undone: it can be made again"
     out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
-    assert code == 200 and out["ok"], out
-    assert not any(s["workoutId"] == 4011 for s in fake.data["schedule"].values())
+    # R1-01A BC-3: the put-back entry has a new calendar id, so the sealed
+    # removal no longer matches and is refused; it has to be asked for again.
+    # The session stays on the calendar exactly once.
+    assert code == 409 and "content changed" in out["error"], out
+    assert [s["workoutId"] for s in fake.data["schedule"].values()].count(4011) == 1
 
 
 def test_a_removal_garmin_refused_can_be_tried_again(store, today, monkeypatch):
@@ -510,7 +515,7 @@ def test_a_moved_session_leaves_the_week_it_came_from_honest(store, today, monke
     back = next(i for i in plan.read(week["id"], store)["items"] if i["day"] == it["day"])
     assert back.get("schedule_id") in fake.data["schedule"], "the week knows its entry again"
     out = owner_undo(store, fake, week["id"], today=today)
-    assert not any(s["workoutId"] == back["workout_id"] for s in fake.data["schedule"].values()), out
+    assert not any(s["workoutId"] == back["workout_id"] for s in fake.data["schedule"].values()), (out.get("error"), out.get("warnings"))
 
 
 def test_the_coach_words_hold_across_a_week_and_name_a_day_off(store, today, monkeypatch):
@@ -597,9 +602,10 @@ def test_a_second_copy_taken_off_leaves_the_first_ones_record(store, today, monk
          for sid, d, w in ((11, monday, 11), (12, monday + timedelta(days=1), 12), (16, sat, 16),
                            (17, sat + timedelta(days=1), 16))],
         today - timedelta(days=7), today + timedelta(days=14))
-    p = plan.propose_change(store, [{"schedule_id": 17, "action": "remove"}], today=today)
-    fake = FakeGarmin(schedule={17: {"workoutId": 4016, "date": (sat + timedelta(days=1)).isoformat()}})
-    owner_apply(store, fake, p["id"], today=today)
+    # R1-01A BC-1: the copy the athlete made in Connect has no schedule
+    # receipt, so the app does not offer to take it off at all.
+    with pytest.raises(ValueError, match="not put on the calendar by this app"):
+        plan.propose_change(store, [{"schedule_id": 17, "action": "remove"}], today=today)
     rec = {w["workout_id"]: w["schedule_id"] for w in store.own_workouts()}
     assert rec[4016] == 16, "the original entry's record stands"
 
@@ -632,7 +638,8 @@ def test_a_change_undone_after_its_day_leaves_that_day_alone(store, today, monke
     assert placed in fake.data["schedule"], "Friday has passed: left as it was"
     monkeypatch.setattr(plan.paths, "today", lambda: later)
     assert plan.changes_on_calendar(store) == [], "a change in the past is not offered for undo"
-    assert any("that day has passed" in w for w in out.get("warnings") or []), out
+    # R1-01A BC-2: the undo approval is day-bound, so it is refused outright.
+    assert out.get("status") == "blocked" and out.get("error"), out
 
 
 def test_one_unreadable_proposal_does_not_take_the_page_down(store, today):
@@ -661,8 +668,10 @@ def test_a_move_whose_new_day_passed_leaves_the_old_day_on(store, today):
                                 12: {"workoutId": 4012, "date": tue.isoformat()}})
     out = owner_apply(store, fake, p["id"], today=tue)      # Monday has passed
     assert 16 in fake.data["schedule"], "Saturday stays: its new day passed"
-    assert 12 not in fake.data["schedule"], "the other move went through"
-    assert any("Sat" in w or sat.isoformat() in w for w in out.get("warnings") or []), out
+    # R1-01A BC-2: the whole change is refused on the later day, so the other
+    # move does not go through either; nothing comes off without its new day.
+    assert 12 in fake.data["schedule"] and out.get("status") == "blocked", out
+    assert "stale proposal" in out["error"], out
 
 
 def test_the_size_note_says_what_it_could_not_count(store, today):
@@ -860,9 +869,13 @@ def test_an_unclear_removal_is_tried_again_only_against_a_fresh_calendar(store, 
     class GoneButUnclear(_CalendarFake):
         def unschedule_workout(self, sid):
             super().unschedule_workout(sid)
+            # R1-01A: the network goes down right AFTER the entry came off. The
+            # hardened app reads the calendar before it cancels anything, so a
+            # calendar already down beforehand means no attempt at all.
+            self.data["calendar_down"] = True
             raise TimeoutError("read timed out")
 
-    g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=True)
+    g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=False)
     owner_apply(store, g, p["id"], today=today)
     assert 12 not in g.data["schedule"], "it did come off"
     # Garmin hands the id to something else; the calendar can be read again.
@@ -983,9 +996,13 @@ def test_an_unclear_removal_that_did_come_off_is_recorded_as_off(store, today):
     class GoneButUnclear(_CalendarFake):
         def unschedule_workout(self, sid):
             super().unschedule_workout(sid)
+            # R1-01A: the network goes down right AFTER the entry came off. The
+            # hardened app reads the calendar before it cancels anything, so a
+            # calendar already down beforehand means no attempt at all.
+            self.data["calendar_down"] = True
             raise TimeoutError("read timed out")
 
-    g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=True)
+    g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=False)
     owner_apply(store, g, p["id"], today=today)
     g.data["calendar_down"] = False
     out = owner_apply(store, g, p["id"], today=today)

@@ -444,6 +444,19 @@ def _scheduled_workout_id(store: Store, schedule_id: int, *, today: date) -> int
     return None
 
 
+def _refuse_unless_removable(store: Store, entry: dict) -> None:
+    """A proposal may only promise to take off an entry the native writer
+    placed itself and holds a schedule receipt for (write_guard.removable):
+    apply would refuse any other, after the new session had gone up - two
+    sessions on one day (R1-01A). Checked after the reasons a caller gives
+    first (a past day, no workout behind it), so those keep their words."""
+    from . import write_guard
+    if not write_guard.removable(store, int(entry["schedule_id"]), entry.get("workout_id")):
+        raise ValueError(f"schedule {entry['schedule_id']} (\"{entry.get('title')}\" on "
+                         f"{entry.get('day')}) was not put on the calendar by this app, so the "
+                         f"app cannot take it off - change it in Garmin Connect yourself")
+
+
 def _calendar_entries(store: Store, schedule_ids: list[int], *, today: date) -> list[dict]:
     """The calendar entries a proposal may replace: only ids the MIRROR knows,
     so the coach cannot unschedule something it merely claims is there."""
@@ -458,11 +471,6 @@ def _calendar_entries(store: Store, schedule_ids: list[int], *, today: date) -> 
             raise ValueError(f"schedule {sid} is not on the calendar the app knows - sync first, "
                              f"then use the id get_training_readiness prints")
         e = window[int(sid)]
-        from . import write_guard
-        if not write_guard.removable(store, int(sid), e.get("workout_id")):
-            raise ValueError(f"schedule {sid} (\"{e.get('title')}\" on {e.get('day')}) was not put "
-                             f"on the calendar by this app, so the app cannot take it off - "
-                             f"change it in Garmin Connect yourself")
         out.append({"schedule_id": int(sid), "workout_id": e.get("workout_id"),
                     "title": e.get("title"), "day": e.get("day"), "removed": None})
     return out
@@ -548,8 +556,11 @@ def propose(store: Store, kind: str, *, distance_km: float | None = None,
         raise ValueError(f"{blocked}: {logic.check_in_words(said, anchor)}"
                          + (" - nothing is filed while it holds"
                             if blocked == logic.NO_RUN_TODAY else ""))
+    swapped = _calendar_entries(store, list(replaces or []), today=anchor)
+    for entry in swapped:
+        _refuse_unless_removable(store, entry)
     return _file([_item(target, spec)],
-                 replaces=_calendar_entries(store, list(replaces or []), today=anchor),
+                 replaces=swapped,
                  assumptions=spacing_notes(store, target, kind, today=anchor), zones=zones, store=store)
 
 
@@ -1075,6 +1086,8 @@ def propose_change(store: Store, edits: list[dict], *, today: date | None = None
             raise ValueError(f"\"{r.get('title')}\" is not a session this app planned - say the "
                              f"kind and the minutes of the one that takes its place")
         new.append((day, build(kind, minutes), r))
+    for r in replaces:              # after every reason above has had its say
+        _refuse_unless_removable(store, r)
     notes = change_notes(store, anchor, snap, replaces, [(d, sp) for d, sp, _ in new])
     new.sort(key=lambda x: x[0])
     # Each old day knows the session that takes its place: apply takes it off

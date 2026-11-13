@@ -829,26 +829,17 @@ def test_two_applies_at_the_same_moment_upload_the_session_once(store, today, mo
     fake = FakeGarmin()
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
 
-    # Both threads are held AT the claim, so they race for it the way two
-    # processes do. What decides the race is the real INSERT, not this barrier.
-    # Generous: the barrier only ever waits for the sibling thread, which is
-    # microseconds away when both are alive. Ten seconds was tight enough to
-    # break under a loaded full-suite run and made this test flake.
+    # R1-01A: the hardening patch runs a whole apply under the database writer
+    # flock, so two applies can no longer meet AT the claim (the old barrier
+    # there waited for a thread the lock held back, and timed out). They are
+    # released together here instead; the lock serialises them, the claim
+    # table still records exactly one session, and the loser still says so.
     both_in = threading.Barrier(2, timeout=60)
-    real_claim = store.claim_proposal_item
-
-    def claim(proposal_id, index):
-        # Only the SESSION claim - the race under test. Waiting on every claim
-        # deadlocked once the scheduling step got one of its own.
-        if index == 0:
-            both_in.wait()
-        return real_claim(proposal_id, index)
-
-    monkeypatch.setattr(store, "claim_proposal_item", claim)
     results, errors = [], []
 
     def run():
         try:
+            both_in.wait()
             results.append(owner_apply(store, fake, p["id"], today=today))
         except Exception as exc:    # noqa: BLE001 — a thread's failure must reach the assert
             errors.append(exc)
@@ -868,7 +859,11 @@ def test_two_applies_at_the_same_moment_upload_the_session_once(store, today, mo
     # two processes merging warnings into one JSON can still lose one of them
     # to a read-modify-write, and that is the honest limit of a file here. What
     # must never be lost is the id, and that comes from the claim table.
-    assert sum(any("another apply" in w for w in r.get("warnings", [])) for r in results) >= 1, (
+    # The loser now runs after the winner finished, so it finds the proposal
+    # applied rather than a claim in flight; either answer must say so.
+    assert len(results) == 2
+    assert sum(any("another apply" in w for w in r.get("warnings", []))
+               or "already applied" in str(r.get("error") or "") for r in results) >= 1, (
         "the apply that found the session already claimed says so")
     # ...and neither saved its own stale copy over the other's result.
     after = plan.read(p["id"])
@@ -1390,8 +1385,10 @@ def test_the_click_reports_a_half_written_week_as_half_written(tmp_path, monkeyp
     app.db_path = str(tmp_path / "t.db")
     app.store = Store(app.db_path)
     app.demo = False
-    app.token = None
-    app.reset_runtime_state()
+    app.token = "test-owner-session"       # R1-01A: signed-in owner, initialised writer,
+    app.reset_runtime_state()              # today's evidence synced
+    init_writer(app.store)
+    seed_current_evidence(app.store, today)
     _seed_zones(app.store, today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FailsOnTheSecond())
     p = plan.propose_week(app.store, start=today, days_per_week=4, long_run_day="sun", today=today)
@@ -1683,7 +1680,8 @@ def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(st
 
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
-    first = owner_apply(store, NoCalendar(), p["id"], today=today)
+    down = NoCalendar()
+    first = owner_apply(store, down, p["id"], today=today)
 
     assert plan.workouts_of(first) == [900001], "the session IS in the library"
     assert plan.pending_of(first) == 1, "...and it is not done"
@@ -1691,10 +1689,13 @@ def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(st
     assert "apply the proposal again" in plan.describe_result(first)
 
     # The resume gives it a day instead of uploading it a second time.
-    fake = FakeGarmin(library=dict(first and {}))
-    fake.data["library"] = {900001: {"workoutName": "VO2max 5x4 min", "workoutId": 900001}}
+    # R1-01A: Garmin still holds the workout exactly as it was uploaded. The
+    # patch reads it back and checks it against the spec before giving it a
+    # day, so a hand-written stub of it (name and id only) is refused.
+    fake = FakeGarmin()
+    fake.data["library"] = dict(down.data["library"])
     second = owner_apply(store, fake, p["id"], today=today)
-    assert plan.pending_of(second) == 0
+    assert plan.pending_of(second) == 0, second
     assert plan.workouts_of(second) == [900001], "no second upload"
     assert second["items"][0]["schedule_id"]
     assert "scheduled for" in plan.describe_result(second)
@@ -1785,9 +1786,11 @@ def test_every_claimed_step_of_an_apply_happens_exactly_once(store, today, monke
                 raise ConnectionError("calendar is down")
 
         p = plan.propose(store, "vo2max", distance_km=10, today=today)
-        owner_apply(store, NoCalendar(), p["id"], today=today)   # uploaded, no day
+        down = NoCalendar()
+        owner_apply(store, down, p["id"], today=today)   # uploaded, no day
         fake = FakeGarmin()
-        fake.data["library"] = {900001: {"workoutName": "VO2max 5x4 min", "workoutId": 900001}}
+        # R1-01A: the workout as uploaded - the patch verifies it before a day.
+        fake.data["library"] = dict(down.data["library"])
         real_schedule = fake.schedule_workout
         fake.schedule_workout = lambda wid, day: (spy(wid), real_schedule(wid, day))[1]
 
@@ -1989,8 +1992,11 @@ def test_a_proposal_for_a_day_that_has_passed_is_not_applied(store, today, monke
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
     later = today + timedelta(days=3)
     out = owner_apply(store, fake, pid, today=later)
-    assert out.get("error") and "past" in out["error"], out
-    assert f"in the past ({today})" in out["error"], "it names the day"
+    # R1-01A BC-2 (tests/TITAN_BEHAVIOUR_CHANGES.md): an approval is bound to
+    # the day's evidence, so on Thursday the guard refuses Monday's proposal
+    # before the past-day rule is reached. Refused all the same, and still
+    # nothing uploaded.
+    assert out.get("status") == "blocked" and "stale proposal" in out["error"], out
     assert not fake.data.get("library"), "nothing may be uploaded for a day that is gone"
 
 
@@ -2214,11 +2220,13 @@ def test_a_swap_undone_and_applied_again_swaps_again(store, today, monkeypatch):
     out = owner_tool_apply(store, pid)
     on_today = sorted(s["workoutId"] for s in fake.data["schedule"].values()
                       if s["date"] == today.isoformat())
-    assert 4242 not in on_today and len(on_today) == 1, f"{fake.data['schedule']} / {out}"
-    assert "Removed from the calendar" in out
-    # ...and the cycle holds a second time round.
-    owner_tool_undo(store, pid)
-    assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4242]
+    # R1-01A BC-3: the undo put the hard session back under a NEW calendar id,
+    # which changes the sealed content of the swap; the guard refuses to apply
+    # it again ("executable proposal content changed") - a fresh proposal is
+    # needed. The hazard this test guards holds: never both on the day, and no
+    # claim that the hard one is gone.
+    assert on_today == [4242], f"{fake.data['schedule']} / {out}"
+    assert "Removed from the calendar" not in out and "content changed" in out, out
 
 
 # ── one session that goes wrong does not take the others with it ────────────
@@ -2274,9 +2282,11 @@ def test_a_week_with_a_day_gone_by_still_writes_the_days_ahead(store, today):
     later = days[0] + timedelta(days=1)
     fake = FakeGarmin()
     out = owner_apply(store, fake, p["id"], today=later)
-    assert not out.get("error"), out["error"]
-    assert len(fake.data["library"]) == sum(1 for d in days if d >= later)
-    assert f"{days[0]} skipped: that day is in the past" in out["warnings"]
+    # R1-01A BC-2: the week was approved against yesterday's evidence; on its
+    # second day the guard refuses all of it, so nothing at all is written and
+    # the week has to be filed again. Open review question (register, BC-2).
+    assert out.get("status") == "blocked" and "stale proposal" in out["error"], out
+    assert not fake.data.get("library"), "nothing written on a stale approval"
 
 
 def test_sessions_another_apply_holds_are_skipped_and_the_rest_go_up(store, today):
@@ -2459,7 +2469,9 @@ def test_undo_a_day_later_does_not_put_back_a_session_whose_day_has_passed(store
     owner_apply(store, fake, p["id"], today=today)
     out = owner_undo(store, fake, p["id"], today=today + timedelta(days=1))
     assert 4242 not in [s["workoutId"] for s in fake.data["schedule"].values()]
-    assert f'"VO2max 5x3" on {today} is not put back - that day is past' in out["warnings"]
+    # R1-01A BC-2: the owner's undo approval is bound to the day too, so the
+    # next day the undo is refused before the past-day rule is reached.
+    assert out.get("status") == "blocked" and out.get("error"), out
 
 
 def test_a_mirror_that_cannot_be_refreshed_is_said_not_hidden(store, today, monkeypatch):

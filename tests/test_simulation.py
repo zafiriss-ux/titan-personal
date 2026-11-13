@@ -124,8 +124,8 @@ def test_the_short_day_expectation_can_fail():
 
 def test_the_profile_and_late_yes_expectations_can_fail():
     """The contradictory profile's check fires on a session on a day off; the
-    late yes's check fires on an entry scheduled into the past and on a skipped
-    day the result does not name."""
+    late yes's check fires on an entry scheduled into the past and on a late
+    yes that was not refused (R1-01A BC-2)."""
     from datetime import timedelta
 
     course = sim.simulate(sim.PERSONAS["contradictory"], weeks=2)
@@ -138,6 +138,10 @@ def test_the_profile_and_late_yes_expectations_can_fail():
     yes = next(r for r in course.days if r.applied)
     sessions, result, schedule = yes.applied
     earlier = (yes.day - timedelta(days=2)).isoformat()
-    yes.applied = (sessions, {**result, "warnings": []}, {**schedule, 1: {"date": earlier}})
+    # R1-01A BC-2: a late yes is refused (the approval is day-bound), so the
+    # check now fires on a late yes that was NOT refused, or that wrote anyway.
+    yes.applied = (sessions, {**result, "status": "applied", "error": None},
+                   {**schedule, 1: {"date": earlier}})
     broken = "\n".join(sim.check(course))
-    assert "scheduled into the past" in broken and "does not say" in broken, broken
+    assert "scheduled into the past" in broken and "was not refused" in broken, broken
+    assert "still wrote to the calendar" in broken, broken

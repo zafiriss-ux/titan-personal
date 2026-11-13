@@ -275,6 +275,11 @@ class _Sim:
         self.weeks = weeks
         self.rng = random.Random(persona.seed)
         self.store = Store(home / "sim.db")
+        # R1-01A: the owner set up the native writer under the current policy,
+        # as every install that may write has (write_guard.initialize).
+        from runspector import write_guard
+        write_guard.initialize(self.store, principal="owner",
+                               accepted_policy=write_guard.policy_digest())
         self.course = Course(persona)
         self.aid = 8_000_000_000
         self.wid = 7_000_000
@@ -485,7 +490,17 @@ class _Sim:
         pid, _, sessions = pending
         self.pending = None
         before = set(self.garmin.data.get("schedule") or {})
-        result = plan.apply(self.store, self.garmin, pid, today=day)
+        # R1-01A: the yes is the owner's approval, asked for the way the card
+        # asks (write_guard.authorize); a refused approval is no approval.
+        from runspector import write_guard
+        a = (plan.read(pid, self.store) or {}).get("authority") or {}
+        try:
+            token = write_guard.authorize(self.store, pid, principal="owner", action="apply",
+                                          revision=a.get("revision"), epoch=a.get("epoch"),
+                                          digest=a.get("digest"))
+        except write_guard.Denied:
+            token = None
+        result = plan.apply(self.store, self.garmin, pid, today=day, authorization=token)
         placed = {date.fromisoformat(it["day"]) for it in result.get("items") or []
                   if it.get("workout_id")}
         for d, kind, mins in sessions:
@@ -559,9 +574,13 @@ def simulate(persona: Persona, weeks: int = 16, probe=None) -> Course:
 
     real_today = paths.today
     old_home = os.environ.get("RUNSPECTOR_HOME")
+    old_anchor = os.environ.get("RUNSPECTOR_RECOVERY_ANCHOR_DIR")
     os.environ.setdefault("RUNSPECTOR_TZ", "Europe/Berlin")
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as anchors:
         os.environ["RUNSPECTOR_HOME"] = tmp
+        # The writer's recovery anchor: owner-only, outside the athlete home.
+        os.chmod(anchors, 0o700)
+        os.environ["RUNSPECTOR_RECOVERY_ANCHOR_DIR"] = anchors
         clock = [START]
         paths.today = lambda: clock[0]
         try:
@@ -609,6 +628,10 @@ def simulate(persona: Persona, weeks: int = 16, probe=None) -> Course:
                 os.environ.pop("RUNSPECTOR_HOME", None)
             else:
                 os.environ["RUNSPECTOR_HOME"] = old_home
+            if old_anchor is None:
+                os.environ.pop("RUNSPECTOR_RECOVERY_ANCHOR_DIR", None)
+            else:
+                os.environ["RUNSPECTOR_RECOVERY_ANCHOR_DIR"] = old_anchor
 
 
 # ── what a runner expects of a coach ─────────────────────────────────────────
@@ -906,8 +929,11 @@ def check(course: Course) -> list[str]:
                 out.append(f"{r.day}: {asked} runs asked, {7 - len(off)} free days, and the week "
                            f"does not say why it planned fewer")
 
-    # A yes given late puts nothing on a day that has passed, says which days
-    # it skipped, and puts the rest of the week where it belongs.
+    # A yes given late puts nothing on a day that has passed. R1-01A BC-2
+    # (tests/TITAN_BEHAVIOUR_CHANGES.md): the owner's approval is bound to the
+    # day's evidence, so a yes days later is refused outright - it says so and
+    # writes nothing; the week has to be filed again. (Upstream: it skipped the
+    # past days, said which, and put the rest of the week on the watch.)
     for r in days:
         if not r.applied:
             continue
@@ -915,16 +941,11 @@ def check(course: Course) -> list[str]:
         past = [d for d in schedule.values() if str(d.get("date")) < r.day.isoformat()]
         if past:
             out.append(f"{r.day}: the late yes scheduled into the past: {past}")
-        gone = [d for d, _, _ in sessions if d < r.day]
-        said = " ".join(result.get("warnings") or []) + " " + str(result.get("error") or "")
-        for d in gone:
-            if d.isoformat() not in said:
-                out.append(f"{r.day}: the late yes does not say {d} was skipped ({said.strip()!r})")
-        ahead = {d.isoformat() for d, _, _ in sessions if d >= r.day}
-        placed = {str(e.get("date")) for e in schedule.values()}
-        if not ahead <= placed:
-            out.append(f"{r.day}: days still ahead were not put on the watch: "
-                       f"{sorted(ahead - placed)}")
+        if result.get("status") != "blocked" or not result.get("error"):
+            out.append(f"{r.day}: a late yes on a stale approval was not refused: "
+                       f"{result.get('status')!r} {result.get('error')!r}")
+        if schedule:
+            out.append(f"{r.day}: a refused late yes still wrote to the calendar: {schedule}")
 
     # How the runs went (roadmap 22): what was put in is what the coach is told.
     spread = course.spread.get("spread")

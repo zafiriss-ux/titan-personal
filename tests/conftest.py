@@ -357,7 +357,14 @@ class FakeGarmin:
     def schedule_workout(self, workout_id, date_str):
         sched = self.data.setdefault("schedule", {})
         forced = self.data.get("next_schedule_ids")
-        sid = forced.pop(0) if forced else 500_000 + len(sched) + 1
+        # Monotonic, like Garmin's: counting the live entries handed out an id
+        # still in use once one had been taken off, and the new entry silently
+        # replaced the old one in this dict (R1-01A: the guard's raw calendar
+        # read then rightly found the old entry missing).
+        self.data["schedule_seq"] = max(self.data.get("schedule_seq", 0), len(sched)) + 1
+        sid = forced.pop(0) if forced else 500_000 + self.data["schedule_seq"]
+        if sid in sched:
+            raise AssertionError(f"FakeGarmin: schedule id {sid} handed out twice")
         sched[sid] = {"workoutId": int(workout_id), "date": date_str}
         return {"workoutScheduleId": sid}
 
