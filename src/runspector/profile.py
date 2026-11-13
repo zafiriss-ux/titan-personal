@@ -129,7 +129,7 @@ def write(data: dict) -> None:
     """Atomically and owner-only - the note is the athlete's own words, and the
     web route and the CLI both write here."""
     path = paths.profile_path()
-    paths.write_json_atomic(path, data)
+    paths.write_authority_json(path, data)
     try:
         os.chmod(path, 0o600)
     except OSError:          # Windows: no POSIX modes, the home directory guards it

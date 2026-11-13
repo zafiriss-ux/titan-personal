@@ -313,7 +313,8 @@ def _file_locked(items: list[dict], *, replaces: list[dict], assumptions: list[s
         except write_guard.Denied as exc:
             proposal['authority_error'] = str(exc)
     cleanup()
-    paths.write_json_atomic(_path(proposal["id"]), proposal)
+    paths.write_authority_json(_path(proposal["id"]), proposal,
+                               store.path if store is not None else None)
     return proposal
 
 
@@ -410,7 +411,7 @@ def _finish(store: Store, proposal_id: str, local: dict, warnings: list[str]) ->
     _reconcile(store, fresh)
     if fresh.get("status") == "applied" and not fresh.get("applied_at"):
         fresh["applied_at"] = _now().isoformat(timespec="seconds")
-    paths.write_json_atomic(_path(proposal_id), fresh)
+    paths.write_authority_json(_path(proposal_id), fresh, store.path)
     return fresh
 
 
@@ -1071,7 +1072,7 @@ def propose_change(store: Store, edits: list[dict], *, today: date | None = None
     # Who filed it - the athlete in the strip, or the coach from their words
     # (security review: the coach's change was labelled as the athlete's own).
     p["filed_by"] = "coach" if filed_by == "coach" else "athlete"
-    paths.write_json_atomic(_path(p["id"]), p)
+    paths.write_authority_json(_path(p["id"]), p, store.path)
     return p
 
 
@@ -1825,7 +1826,7 @@ def _rewrite_items(match, change) -> None:
                 change(it)
                 hit = True
         if hit:
-            paths.write_json_atomic(f, d)
+            paths.write_authority_json(f, d)
 
 
 def retry_of(p: dict) -> int:

@@ -324,9 +324,24 @@ _REPLACE_ATTEMPTS = 6
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
+    """Unlocked: jobs, cards, card evidence and account settings are not
+    writer-authority state. Holding the database writer lock here made every
+    such write wait behind an apply that holds it across provider calls, and a
+    second thread of the same process blocked on its own lock descriptor
+    (tests/test_writer_lock_scope.py). Authority files - proposals and the
+    profile - use `write_authority_json`."""
+    _write_json_atomic(path, data)
+
+
+def write_authority_json(path: Path, data: dict, db: str | Path | None = None) -> None:
+    """A file the writer authority reads (a proposal, the athlete profile):
+    written under the writer lock of `db` (default: this home's database), so
+    it cannot change while an approval or an effect is being validated. The
+    lock is re-entrant within one thread's context."""
     from .write_guard import lock_for
-    with lock_for(db_path()):
-        _write_json_atomic(path,data)
+    with lock_for(db if db is not None else db_path()):
+        _write_json_atomic(path, data)
+
 
 def _write_json_atomic(path: Path, data: dict) -> None:
     """Write atomically, via a temp file in the same directory. Shared by the
