@@ -100,6 +100,17 @@ and test changes only inside the undo path, the proposal card and the tests:
 
 These commits change the policy digest again (`plan.py`, `write_guard.py`).
 
+## Second audit remediation, 75a43f6 (2026-11-13)
+
+- `b852444` R2-01, R2-02 (`garmin.py`, `plan.py`, `write_guard.py`,
+  `web/server.py`; fake-only `conditional_schedule_workout` and
+  `ACCOUNT_LIBRARY` in `tests/conftest.py`; `tests/test_receipt_and_content.py`).
+- `2dfa04f` review G1 (`garmin.verify` enum ids).
+- `e17f96d`, `c9b6852`, `477e61a` internal final review probes.
+- The commit adding this note: inventory (+309 ids) and the register.
+
+These commits change the policy digest again.
+
 ## Legacy TITAN feature matrix
 
 `docs/LEGACY_TITAN_FEATURE_RETENTION_MATRIX.md` is a documentation deliverable

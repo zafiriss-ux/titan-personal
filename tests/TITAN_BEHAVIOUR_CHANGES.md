@@ -282,3 +282,71 @@ behaviour.
   its rendering and the `complete` rule are.
 - The writer policy digest changes again; an existing installation must
   accept the new policy before writing.
+
+## Audit of 75a43f6 (second independent audit, 2026-11-13): R2-01, R2-02
+
+"R2-01/R2-02" name findings of the second audit round, not the R2 milestone.
+Independent reproduction on `75a43f6`: 22 failing cases, 2 passing controls
+(`/mnt/project-files/r1/evidence/repro-r2-before-75a43f6.txt` and
+`test_audit_r2_repro.py`, outside the repo). Against the fix: 23 of 24 pass;
+the one difference is by design (the confirmed restore event now also carries
+`expected_digest`).
+
+| Id | Severity | Invariant | Root cause on 75a43f6 | Fix | Regression tests | Disposition |
+|---|---|---|---|---|---|---|
+| R2-01 | HIGH | An incomplete or invalid receipt never becomes a confirmed effect or a confirmed restoration. | `write_guard.effect` marked every event `confirmed` when the call raised nothing; `garmin.schedule` returned `None` for a missing id, `int(True)`=1 and -5 passed; `_restore_replaced` then set `restored=True`, released its claim and the undo could close. `upload_workout` and apply `_place` had the same confirmed-without-receipt event. | `b852444`: `receipt_id` (1..2**63-1, canonical digits) checked in `effect` for `schedule` and `upload`; otherwise the event stays `unknown` and `IncompleteReceipt` is raised; `_created_nothing` treats it as unclear. | `test_receipt_and_content::test_r2_01_*` | FIXED (pending hosted CI) |
+| R2-02 | HIGH | Undo restores only a workout whose remote executable content matches the approved prescription, through a conditional schedule. | Restoration scheduled the old workout id with no read-back; `verify` was not used and does not check `workoutId`. | `b852444`, `2dfa04f`: preflight before any cancellation (identity, `verify`, digest) refuses the whole undo; a re-check just before the write; restoration only through `conditional_schedule_workout(workout_id, day, expected_digest)`; `effect` refuses an undo schedule without a digest; `verify` checks the top-level sport and refuses unknown or bool enum ids. | `test_receipt_and_content::test_r2_02_*` | FIXED (pending hosted CI) |
+
+Internal final review (three rounds, reviewer not an author; probes kept as
+`tests/test_final_review_probes.py`, 217): round 1 found F1 (MEDIUM, ids the
+database cannot hold were confirmed then lost), F2 (MEDIUM, top-level sport
+unchecked), F3 (LOW, fixture read back a deleted workout), F5 (LOW, `'007'`
+accepted); round 2 found G1 (MEDIUM-LOW, unknown enum id beside a known key
+passed `verify`). All fixed; round 3 verdict PASS at `c9b6852` (source
+unchanged since). F4 accepted: a provider decline leaves the event `unknown`
+until operator reconciliation (the existing fail-closed rule).
+
+### Provider limitation (R2-02 time of check / time of use)
+
+garminconnect 0.3.20 `schedule_workout(id, date)` sends only the date: no
+version, ETag or condition, and `update_workout` edits a workout in place
+under the same id. A read-back followed by a schedule is not atomic, so the
+real provider cannot guarantee that what is scheduled is what was verified.
+Restoration therefore requires the atomic conditional capability
+`conditional_schedule_workout`, which the real client lacks
+(`garmin.can_restore_safely()` is False): with the real adapter every undo
+that would put a session back is refused up front. Undo by removal was
+already refused there (D1), so real-adapter behaviour does not change. The
+fake's conditional call is a test double, not a verified provider contract;
+the future R2B acceptance gate for restoration stays BLOCKED until a provider
+capability with these semantics is verified.
+
+### Behaviour changes from this round
+
+- A `schedule` or `upload` answer without a valid id leaves the effect
+  `unknown`, the claim held, the day named; nothing retries it.
+- Undo of a change that took sessions off is refused before anything is
+  written when the adapter cannot schedule conditionally, or the old
+  workout's content, identity or sport differs from what was approved.
+- `verify` (also used by apply's read-back) refuses a top-level sport other
+  than running and enum ids that are unknown, bool or not int.
+- The card's `can_undo` needs the conditional scheduling too when the
+  proposal replaced sessions (no change with the real adapter).
+
+### Test fixture changes (reviewed)
+
+- `tests/conftest.py`: fake-only `conditional_schedule_workout`;
+  `ACCOUNT_LIBRARY`, one Garmin library per test, so a workout placed through
+  `place_through_the_app` with one double reads back unchanged through the
+  next (13 existing undo tests needed it; no expectation changed).
+  `delete_workout` removes from it too.
+- `test_undo_integrity::test_p1_02_restore_under_a_hard_decision_puts_the_same_workout_back`:
+  the exact confirmed evidence now includes `expected_digest` (stricter).
+
+### Residual limitations
+
+- Apply `_place` reads back and verifies, then schedules unconditionally: the
+  same check-then-write window exists for a workout the app uploaded moments
+  earlier. Not changed (out of this unit's scope); LOW.
+- Strict int enum ids: if real Garmin returned string ids, apply would report
+  MISMATCH (fails closed). Not verifiable without provider access.
