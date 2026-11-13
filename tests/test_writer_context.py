@@ -97,10 +97,19 @@ def test_the_lock_is_free_again_after_an_exception(db):
     with pytest.raises(RuntimeError):
         with write_guard.lock_for(db):
             raise RuntimeError("boom")
-    done = threading.Event()
-    t = threading.Thread(target=lambda: (write_guard.lock_for(db).__enter__(), done.set()), daemon=True)
-    t.start()
-    assert done.wait(5), "the lock stayed held after an exception"
+
+    def acquire(done: threading.Event) -> None:
+        # Entered AND left: the thread never keeps the lock past its block.
+        with write_guard.lock_for(db):
+            done.set()
+
+    for attempt in ("after the exception", "after that thread released it"):
+        done = threading.Event()
+        t = threading.Thread(target=acquire, args=(done,), daemon=True)
+        t.start()
+        t.join(5)
+        assert not t.is_alive(), f"another thread could not take the lock {attempt}"
+        assert done.is_set(), f"the lock stayed held {attempt}"
 
 
 def test_an_effect_approval_does_not_travel_to_a_copied_context():
