@@ -341,6 +341,26 @@ def effect(operation, evidence=None):
                 c.execute("UPDATE writer_reconciliation SET state='Connect cancelled; device receipt unknown' WHERE workout_id=?",
                           ((evidence or {}).get('workout_id'),))
 
+def removable(store, schedule_id, workout_id):
+    """Read-only, for PROPOSING a removal: True only for an entry the native
+    writer itself placed - durable ownership of the workout plus a confirmed
+    schedule receipt for exactly this (schedule id, workout id). The same two
+    facts owner_target requires before any cancellation; checked up front so a
+    proposal never promises a swap that apply must refuse (R1-01A: the new
+    session went up and the old one stayed - two sessions on one day).
+    Grants nothing: apply re-checks everything through owner_target."""
+    if workout_id is None:
+        return False
+    wid=int(workout_id)
+    if wid not in {w['workout_id'] for w in store.own_workouts()}:
+        return False
+    with store._conn() as c:
+        if not c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='writer_events'").fetchone():
+            return False
+        receipts=list(c.execute("SELECT evidence FROM writer_events WHERE operation='schedule' AND outcome='confirmed'"))
+    return any(json.loads(r['evidence']).get('provider_schedule_id')==int(schedule_id)
+               and json.loads(r['evidence']).get('workout_id')==wid for r in receipts)
+
 def owner_target(client,schedule_id):
     permit=_permit.get()
     if permit is None:raise Denied('native cancellation bypass')

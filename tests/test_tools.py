@@ -10,7 +10,8 @@ import pytest
 
 from conftest import (DETAIL, FakeGarmin, make_activity, make_day, make_split, owner_apply,
                       owner_tool_apply, owner_tool_undo, owner_undo, own_ids,
-                      seed_current_evidence, init_writer, owner_click)
+                      seed_current_evidence, init_writer, owner_click,
+                      place_through_the_app)
 from runspector import demo, garmin, sync, tools
 from runspector.models import ScheduledWorkout
 from runspector.store import CLAIM_STALE_MINUTES, Store
@@ -789,6 +790,7 @@ def test_a_swap_proposal_unschedules_the_old_entry_when_applied(store, today, mo
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -932,6 +934,7 @@ def test_a_swap_is_checked_again_at_apply_time_not_only_when_proposed(store, tod
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1107,6 +1110,7 @@ def test_the_summary_drops_the_removal_claim_when_the_unschedule_failed(store, t
     _seed_zones(store, today)
     fake = _UnscheduleRefused(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1137,6 +1141,7 @@ def test_an_unschedule_that_happened_is_not_attempted_twice(store, today, monkey
     _seed_zones(store, today)
     fake = Flaky(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1275,6 +1280,7 @@ def test_a_swap_touches_nothing_the_mirror_cannot_still_confirm(store, today, mo
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1303,6 +1309,7 @@ def test_an_unschedule_survives_the_process_that_did_it(store, today, monkeypatc
 
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1407,6 +1414,7 @@ def test_two_applies_race_for_the_calendar_step_and_only_one_unschedules(store, 
 
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -1765,6 +1773,7 @@ def test_every_claimed_step_of_an_apply_happens_exactly_once(store, today, monke
     elif step == "calendar entry":
         fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
         fake.unschedule_workout = spy
+        _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
         store.replace_scheduled_workouts(
             [ScheduledWorkout(777, today, workout_id=4242, title="VO2max 5x3", sport="running")],
             today, today)
@@ -2167,6 +2176,7 @@ def test_taking_a_swap_back_off_puts_the_replaced_session_back(store, today, mon
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -2193,6 +2203,7 @@ def test_a_swap_undone_and_applied_again_swaps_again(store, today, monkeypatch):
     _seed_zones(store, today)
     fake = FakeGarmin(schedule={777: {"workoutId": 4242, "date": today.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    _placed_earlier(store, today, 777, 4242, "VO2max 5x3")
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=4242,
                                                        title="VO2max 5x3", sport="running")],
                                      today, today)
@@ -2226,6 +2237,15 @@ def _week(store, today) -> dict:
     return p
 
 
+def _placed_earlier(store, today, sid, wid, title):
+    """R1-01A: the entry a swap replaces was put on the calendar by this app
+    earlier, through the guarded apply (conftest.place_through_the_app) - the
+    hardened app takes off nothing it did not place itself and hold a schedule
+    receipt for. Same ids and title as before; its kind is immaterial here."""
+    place_through_the_app(store, today, "easy", today=today, workout_id=wid,
+                          schedule_id=sid, name=title, duration_min=40)
+
+
 def _swap(store, today, *entries, client=FakeGarmin):
     """A proposal for today that replaces `entries` - (schedule id, workout id,
     title) - on Garmin's calendar and in the mirror."""
@@ -2234,6 +2254,8 @@ def _swap(store, today, *entries, client=FakeGarmin):
     _seed_zones(store, today)
     fake = client(schedule={sid: {"workoutId": wid, "date": today.isoformat()}
                             for sid, wid, _ in entries})
+    for sid, wid, t in entries:
+        _placed_earlier(store, today, sid, wid, t)
     store.replace_scheduled_workouts(
         [ScheduledWorkout(sid, today, workout_id=wid, title=t, sport="running")
          for sid, wid, t in entries], today, today)

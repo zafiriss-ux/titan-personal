@@ -458,6 +458,11 @@ def _calendar_entries(store: Store, schedule_ids: list[int], *, today: date) -> 
             raise ValueError(f"schedule {sid} is not on the calendar the app knows - sync first, "
                              f"then use the id get_training_readiness prints")
         e = window[int(sid)]
+        from . import write_guard
+        if not write_guard.removable(store, int(sid), e.get("workout_id")):
+            raise ValueError(f"schedule {sid} (\"{e.get('title')}\" on {e.get('day')}) was not put "
+                             f"on the calendar by this app, so the app cannot take it off - "
+                             f"change it in Garmin Connect yourself")
         out.append({"schedule_id": int(sid), "workout_id": e.get("workout_id"),
                     "title": e.get("title"), "day": e.get("day"), "removed": None})
     return out
