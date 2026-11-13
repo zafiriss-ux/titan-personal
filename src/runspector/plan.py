@@ -107,6 +107,13 @@ def _http_status(exc: BaseException) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _why(exc: BaseException) -> str:
+    """The reason in a warning: the guard's own words for a refusal it made,
+    the exception class for anything else (a vendor message may hold ids)."""
+    from .write_guard import Denied
+    return f"refused: {exc}" if isinstance(exc, Denied) else type(exc).__name__
+
+
 def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
     """`True` only when the failure PROVES Garmin created nothing.
 
@@ -125,7 +132,15 @@ def _created_nothing(exc: BaseException, _depth: int = 0) -> bool:
     A connection that was never made (refused, unresolved, connect timeout, TLS)
     proves nothing was sent. A line that broke afterwards - reset, aborted,
     `RemoteDisconnected`, a read timeout - may follow a request Garmin read and
-    filed, so it proves nothing."""
+    filed, so it proves nothing.
+
+    A `write_guard.Denied` is decisive: the guard raises it before the effect
+    is attempted, or (conditional cancellation) when the provider declined to
+    act - either way nothing changed on Garmin (R1-01A: it was read as an
+    "unclear" network failure)."""
+    from .write_guard import Denied
+    if isinstance(exc, Denied):
+        return True
     status = _http_status(exc)
     if status is not None:
         return 400 <= status < 500 and status not in _AMBIGUOUS_4XX
@@ -1276,6 +1291,15 @@ _STIMULUS_WORDS = {"vo2max": "VO2max intervals", "threshold": "threshold reps",
 
 from . import write_guard as _write_guard
 
+def missing_proposal_error(store: Store, proposal_id: str) -> str:
+    """What an apply of an id with no proposal file answers: read-only, so the
+    tool layer can say it without asking the write guard for an approval that
+    cannot exist (the guard itself only says 'proposal missing')."""
+    ids = [x["id"] for x in open_proposals(store)]
+    return (f"no proposal {proposal_id}. Open proposals: "
+            + (", ".join(ids) if ids else "none - call propose_workout first"))
+
+
 @_write_guard.controlled('apply')
 def apply(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
     """Upload, schedule, push, read back, verify - per session, in that order,
@@ -1291,10 +1315,7 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
     store.reap_stale_claims()
     p = read(proposal_id)
     if p is None:
-        ids = [x["id"] for x in open_proposals(store)]
-        return {"id": proposal_id, "status": "unknown",
-                "error": (f"no proposal {proposal_id}. Open proposals: "
-                          + (", ".join(ids) if ids else "none - call propose_workout first"))}
+        return {"id": proposal_id, "status": "unknown", "error": missing_proposal_error(store, proposal_id)}
 
     # The CLAIMS are the truth about what reached Garmin, not the file: two
     # applies writing the same file can lose each other's ids, and the file is
@@ -1408,7 +1429,7 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
                 stays = ("both are on the calendar now" if p["items"]
                          else "it is still on the calendar")
                 warnings.append(f"could not remove \"{r.get('title')}\" from {r.get('day')} "
-                                f"({type(exc).__name__}) - {stays}; apply again to retry")
+                                f"({_why(exc)}) - {stays}; apply again to retry")
             else:
                 warnings.append(f"unclear whether \"{r.get('title')}\" came off {r.get('day')} "
                                 f"({type(exc).__name__}) - apply again: it is checked against your "

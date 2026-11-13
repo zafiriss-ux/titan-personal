@@ -924,11 +924,23 @@ def schedule(client, workout_id: int, day: date) -> int | None:
     return int(sid) if sid else None
 
 
+#: Client capabilities the write path uses ONLY when the client offers them,
+#: and refuses the effect without. The pinned garminconnect offers none of them:
+#: there is no conditional ("remove this entry only if it still holds this
+#: workout") cancellation, so with a real Garmin client every calendar removal
+#: - a swap, a move, a removal, an undo - is refused before any remote call.
+#: That is the deliberate fail-closed state for V12 until a provider capability
+#: with these semantics is verified (handoff FOUNDATION-ADR, reversal conditions).
+OPTIONAL_CLIENT_CAPABILITIES = frozenset({"conditional_unschedule_workout"})
+
+
 def unschedule(client, schedule_id: int) -> None:
     from .write_guard import effect, owner_target, Denied
+    conditional = getattr(client, "conditional_unschedule_workout", None)
+    if conditional is None:
+        raise Denied('provider offers no conditional cancellation; calendar removal is disabled')
     wid, remote = owner_target(client, int(schedule_id))
     with effect('unschedule', {'schedule_id':int(schedule_id),'workout_id':wid,'remote':remote}):
-        conditional = getattr(client, 'conditional_unschedule_workout')
         if not conditional(int(schedule_id), wid):
             raise Denied('remote identity changed at conditional cancellation')
 

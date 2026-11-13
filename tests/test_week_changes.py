@@ -12,12 +12,28 @@ from datetime import date, timedelta
 
 import pytest
 
-from conftest import FakeGarmin, make_activity, make_day
-from runspector import garmin, plan, planning, snapshot, tools
+from conftest import FakeGarmin, make_activity, make_day, owner_apply, owner_tool_apply, owner_tool_undo, owner_undo, seed_current_evidence, owner_click, place_through_the_app, init_writer
+from runspector import garmin, paths, plan, planning, snapshot, tools
 from runspector.models import ScheduledWorkout
 
 # ── what is behind a box ─────────────────────────────────────────────────────
 
+
+
+@pytest.fixture(autouse=True)
+def _athlete_cleared_to_run(request):
+    """These tests are about the calendar mechanics of an approved change. Their
+    athlete has synced today and is cleared to run, so the guard's evidence check
+    passes on its own terms; tests about refusals set their own evidence."""
+    if {"store", "today"} <= set(request.fixturenames) and _asks_the_owner(request.function):
+        seed_current_evidence(request.getfixturevalue("store"), request.getfixturevalue("today"))
+
+
+def _asks_the_owner(fn) -> bool:
+    """Only tests that press apply/undo get the synced athlete: the readiness
+    and summary tests here are about an EMPTY store and must stay empty."""
+    import inspect
+    return "owner_" in inspect.getsource(fn)
 
 def test_a_planned_session_says_what_it_is():
     easy = planning.build_session("easy", duration_min=24,
@@ -63,9 +79,22 @@ def _monday(today: date) -> date:
     return today - timedelta(days=today.weekday()) + timedelta(weeks=1)
 
 
-def _own(store, sid: int, day: date, kind: str, minutes: int) -> planning.SessionSpec:
-    """A session this app planned and put on the calendar."""
+def _own(store, sid: int, day: date, kind: str, minutes: int, *,
+         placed: bool = True) -> planning.SessionSpec:
+    """A session this app planned and put on the calendar.
+
+    R1-01A: a day still ahead is placed through the guarded apply
+    (conftest.place_through_the_app), so it carries the schedule receipt the
+    hardened app needs before it may ever take the entry off again. A day that
+    has passed is only history here - nothing ever removes it - and keeps the
+    plain record; so does `placed=False`, for a test that only READS the
+    calendar and whose premise is a store with no watch data at all."""
     spec = planning.with_fallback(planning.build_session(kind, duration_min=minutes))
+    today = paths.today()
+    if placed and day >= today:
+        place_through_the_app(store, day, kind, today=today, workout_id=4000 + sid,
+                              schedule_id=sid, duration_min=minutes)
+        return spec
     store.record_workout(4000 + sid, name=spec.name, kind=kind,
                          spec_json=json.dumps(planning.to_json(spec)), schedule_id=sid,
                          scheduled_day=day)
@@ -94,11 +123,11 @@ def _history(store, monday: date, minutes_per_week=(150, 150, 150, 150)) -> None
                                                "hr_z4_low": 156, "hr_z5_low": 172})
 
 
-def _the_return_week(store, today):
+def _the_return_week(store, today, *, placed: bool = True):
     """The live case: Mon, Tue and Sat easy 24 min in the coming week."""
     monday = _monday(today)
     _history(store, monday)
-    specs = {sid: _own(store, sid, monday + timedelta(days=off), "easy", 24)
+    specs = {sid: _own(store, sid, monday + timedelta(days=off), "easy", 24, placed=placed)
              for sid, off in ((11, 0), (12, 1), (16, 5))}
     _calendar(store, today, [(sid, monday + timedelta(days=off), specs[sid].name, True)
                              for sid, off in ((11, 0), (12, 1), (16, 5))])
@@ -127,12 +156,12 @@ def test_a_session_taken_out_is_a_proposal_with_nothing_to_upload(store, today, 
     assert "Takes off the calendar" in p["preview"] and monday.isoformat() in p["preview"]
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
-    out = tools.apply_workout(store, p["id"])
+    out = owner_tool_apply(store, p["id"])
     assert 11 not in fake.data["schedule"], out
     assert plan.read(p["id"])["status"] == "applied", "a removal done is applied, not open"
     assert "Removed from the calendar" in out, out
     # ...and it comes back with an undo.
-    tools.undo_workout(store, p["id"])
+    owner_tool_undo(store, p["id"])
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4011]
 
 
@@ -267,6 +296,7 @@ def _app(store):
 
     a = server.App.__new__(server.App)
     a.store, a.demo = store, False
+    a.token = "test-owner-session"     # R1-01A: the owner is signed in to the page
     return a
 
 
@@ -281,11 +311,11 @@ def test_the_strip_files_a_change_and_the_same_buttons_apply_and_undo_it(store, 
     assert "Takes off the calendar" in p["preview"]
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
-    out, code = app.apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], out
     assert 11 not in fake.data["schedule"]
     # A change that only took a session off can be taken back too.
-    out, code = app.undo_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
     assert code == 200, out
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4011]
 
@@ -353,7 +383,7 @@ def test_a_removal_applied_after_its_day_takes_nothing_off(store, today, monkeyp
     p = plan.propose_change(store, [{"schedule_id": 12, "action": "remove"}], today=today)
     fake = FakeGarmin(schedule={12: {"workoutId": 4012, "date": tuesday.isoformat()}})
     later = tuesday + timedelta(days=2)
-    out = plan.apply(store, fake, p["id"], today=later)
+    out = owner_apply(store, fake, p["id"], today=later)
     assert 12 in fake.data["schedule"], "a past day is not changed"
     assert out.get("error") and "passed" in out["error"], out
     assert plan.read(p["id"])["status"] == "open"
@@ -404,11 +434,11 @@ def test_a_move_whose_upload_fails_says_the_old_day_is_off_and_can_be_undone(sto
     fake = _UploadDown(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     app = _app(store)
-    out, code = app.apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"] is False and out["error"], (code, out)
     view = [c for c in [app._change_views()] if c][0]
     assert view and view[0]["id"] == p["id"] and view[0]["taken_off"] == 1, view
-    out, code = app.undo_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], out
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4016]
 
@@ -423,9 +453,9 @@ def test_a_change_made_in_the_strip_stays_there_with_its_undo(store, today, monk
     assert app._change_views() == [], "filed, not applied: nothing to undo yet"
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
-    app.apply_proposal({"proposal_id": pid})
+    owner_click(app, "apply", {"proposal_id": pid})
     assert [v["id"] for v in app._change_views()] == [pid]
-    app.undo_proposal({"proposal_id": pid})
+    owner_click(app, "undo", {"proposal_id": pid})
     assert app._change_views() == [], "undone: nothing left to show"
 
 
@@ -435,11 +465,11 @@ def test_a_removal_undone_can_be_made_again(store, today, monkeypatch):
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     app = _app(store)
-    app.apply_proposal({"proposal_id": p["id"]})
-    out, code = app.undo_proposal({"proposal_id": p["id"]})
+    owner_click(app, "apply", {"proposal_id": p["id"]})
+    out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], "put back is a success"
     assert plan.read(p["id"], store)["status"] == "open", "undone: it can be made again"
-    out, code = app.apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], out
     assert not any(s["workoutId"] == 4011 for s in fake.data["schedule"].values())
 
@@ -448,10 +478,10 @@ def test_a_removal_garmin_refused_can_be_tried_again(store, today, monkeypatch):
     monday = _the_return_week(store, today)
     p = plan.propose_change(store, [{"schedule_id": 11, "action": "remove"}], today=today)
     down = _UnscheduleDown(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
-    out = plan.apply(store, down, p["id"], today=today)
+    out = owner_apply(store, down, p["id"], today=today)
     assert out.get("error") and "both are on the calendar" not in str(out), out
     up = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
-    out = plan.apply(store, up, p["id"], today=today)
+    out = owner_apply(store, up, p["id"], today=today)
     assert not out.get("error") and 11 not in up.data["schedule"], out
 
 
@@ -463,7 +493,7 @@ def test_a_moved_session_leaves_the_week_it_came_from_honest(store, today, monke
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     week = plan.propose_week(store, start=monday, today=today, days_per_week=3, long_run_day="sun")
-    plan.apply(store, fake, week["id"], today=today)
+    owner_apply(store, fake, week["id"], today=today)
     it = next(i for i in plan.read(week["id"], store)["items"] if i["spec"]["kind"] != "long")
     day = date.fromisoformat(it["day"])
     to = next(day + timedelta(days=k) for k in (1, -1, 2, -2)
@@ -471,15 +501,15 @@ def test_a_moved_session_leaves_the_week_it_came_from_honest(store, today, monke
               and day + timedelta(days=k) >= today)
     ch = plan.propose_change(store, [{"schedule_id": it["schedule_id"], "action": "move",
                                       "day": to.isoformat()}], today=today)
-    plan.apply(store, fake, ch["id"], today=today)
+    owner_apply(store, fake, ch["id"], today=today)
     moved_away = next(i for i in plan.read(week["id"], store)["items"] if i["day"] == it["day"])
     assert not moved_away.get("schedule_id"), "its calendar entry is gone"
     assert plan.pending_of(plan.read(week["id"], store), today) == 0, \
         "the week does not offer to put back what the athlete moved"
-    plan.undo(store, fake, ch["id"], today=today)
+    owner_undo(store, fake, ch["id"], today=today)
     back = next(i for i in plan.read(week["id"], store)["items"] if i["day"] == it["day"])
     assert back.get("schedule_id") in fake.data["schedule"], "the week knows its entry again"
-    out = plan.undo(store, fake, week["id"], today=today)
+    out = owner_undo(store, fake, week["id"], today=today)
     assert not any(s["workoutId"] == back["workout_id"] for s in fake.data["schedule"].values()), out
 
 
@@ -536,10 +566,10 @@ def test_a_move_whose_old_day_would_not_come_off_can_be_tried_again(store, today
     fake = _UnscheduleOnceDown(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     app = _app(store)
-    out, code = app.apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert 16 in fake.data["schedule"]
     assert out["proposal"]["retry_off"] == 1, out
-    out, code = app.apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and 16 not in fake.data["schedule"], (code, out)
 
 
@@ -550,7 +580,7 @@ def test_the_apply_answer_carries_what_the_page_needs(store, today, monkeypatch)
     p = plan.propose_change(store, [{"schedule_id": 11, "action": "remove"}], today=today)
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
-    out, code = _app(store).apply_proposal({"proposal_id": p["id"]})
+    out, code = owner_click(_app(store), "apply", {"proposal_id": p["id"]})
     assert out["proposal"]["taken_off"] == 1 and out["proposal"]["change"] is True, out
 
 
@@ -569,7 +599,7 @@ def test_a_second_copy_taken_off_leaves_the_first_ones_record(store, today, monk
         today - timedelta(days=7), today + timedelta(days=14))
     p = plan.propose_change(store, [{"schedule_id": 17, "action": "remove"}], today=today)
     fake = FakeGarmin(schedule={17: {"workoutId": 4016, "date": (sat + timedelta(days=1)).isoformat()}})
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     rec = {w["workout_id"]: w["schedule_id"] for w in store.own_workouts()}
     assert rec[4016] == 16, "the original entry's record stands"
 
@@ -583,7 +613,7 @@ def test_a_removal_that_did_not_happen_says_which_and_why(store, today):
             raise TimeoutError("read timed out")
 
     fake = Unclear(schedule={12: {"workoutId": 4012, "date": (monday + timedelta(days=1)).isoformat()}})
-    out = plan.apply(store, fake, p["id"], today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
     assert "unclear" in out["error"] and "gone already" not in out["error"], out["error"]
 
 
@@ -595,10 +625,10 @@ def test_a_change_undone_after_its_day_leaves_that_day_alone(store, today, monke
     p = plan.propose_change(store, [{"schedule_id": 16, "action": "move", "day": fri.isoformat()}],
                             today=today)
     fake = FakeGarmin(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     placed = plan.read(p["id"], store)["items"][0]["schedule_id"]
     later = sat + timedelta(days=1)
-    out = plan.undo(store, fake, p["id"], today=later)
+    out = owner_undo(store, fake, p["id"], today=later)
     assert placed in fake.data["schedule"], "Friday has passed: left as it was"
     monkeypatch.setattr(plan.paths, "today", lambda: later)
     assert plan.changes_on_calendar(store) == [], "a change in the past is not offered for undo"
@@ -629,7 +659,7 @@ def test_a_move_whose_new_day_passed_leaves_the_old_day_on(store, today):
     ], today=today)
     fake = FakeGarmin(schedule={16: {"workoutId": 4016, "date": sat.isoformat()},
                                 12: {"workoutId": 4012, "date": tue.isoformat()}})
-    out = plan.apply(store, fake, p["id"], today=tue)      # Monday has passed
+    out = owner_apply(store, fake, p["id"], today=tue)      # Monday has passed
     assert 16 in fake.data["schedule"], "Saturday stays: its new day passed"
     assert 12 not in fake.data["schedule"], "the other move went through"
     assert any("Sat" in w or sat.isoformat() in w for w in out.get("warnings") or []), out
@@ -674,14 +704,14 @@ def test_a_change_moved_on_again_is_not_undone_into_a_double(store, today):
     thu = (monday + timedelta(days=3)).isoformat()
     c1 = plan.propose_change(store, [{"schedule_id": 11, "action": "move", "day": thu}],
                              today=today)
-    plan.apply(store, fake, c1["id"], today=today)
+    owner_apply(store, fake, c1["id"], today=today)
     placed = plan.read(c1["id"], store)["items"][0]
     c2 = plan.propose_change(store, [{"schedule_id": placed["schedule_id"], "action": "move",
                                       "day": (monday + timedelta(days=4)).isoformat()}], today=today)
-    plan.apply(store, fake, c2["id"], today=today)
+    owner_apply(store, fake, c2["id"], today=today)
     assert [c["id"] for c in plan.changes_on_calendar(store)] == [c2["id"]], \
         "a change moved on again is not offered for undo"
-    out = plan.undo(store, fake, c1["id"], today=today)
+    out = owner_undo(store, fake, c1["id"], today=today)
     days = sorted(s["date"] for s in fake.data["schedule"].values())
     assert monday.isoformat() not in days, (days, out)
     assert any("later change moved it on" in w for w in out.get("warnings") or []), out
@@ -695,8 +725,8 @@ def test_a_change_whose_new_day_passed_is_not_undone_into_a_double(store, today)
     fake = FakeGarmin(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
     p = plan.propose_change(store, [{"schedule_id": 16, "action": "move", "day": thu.isoformat()}],
                             today=today)
-    plan.apply(store, fake, p["id"], today=today)
-    plan.undo(store, fake, p["id"], today=fri)
+    owner_apply(store, fake, p["id"], today=today)
+    owner_undo(store, fake, p["id"], today=fri)
     assert not any(s["date"] == sat.isoformat() for s in fake.data["schedule"].values()), \
         fake.data["schedule"]
 
@@ -705,13 +735,13 @@ def test_an_unclear_put_back_is_no_quiet_success(store, today, monkeypatch):
     monday = _the_return_week(store, today)
     p = plan.propose_change(store, [{"schedule_id": 11, "action": "remove"}], today=today)
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
 
     class Unclear(FakeGarmin):
         def schedule_workout(self, wid, d):
             raise TimeoutError("read timed out")
 
-    plan.undo(store, Unclear(schedule=dict(fake.data["schedule"])), p["id"], today=today)
+    owner_undo(store, Unclear(schedule=dict(fake.data["schedule"])), p["id"], today=today)
     after = plan.read(p["id"], store)
     assert after["status"] == "applied", "unclear: not offered again as if nothing happened"
 
@@ -735,7 +765,7 @@ def test_a_local_write_failing_after_garmin_removed_keeps_the_removal(store, tod
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(store, "set_workout_schedule", broken)
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     assert 11 not in fake.data["schedule"]
     assert plan.read(p["id"])["replaces"][0]["removed"] is True, "undo must still put it back"
 
@@ -749,11 +779,11 @@ def test_an_unclear_removal_can_be_tried_again_and_says_so(store, today):
             raise TimeoutError("read timed out")
 
     tue = (monday + timedelta(days=1)).isoformat()
-    out = plan.apply(store, Unclear(schedule={12: {"workoutId": 4012, "date": tue}}),
+    out = owner_apply(store, Unclear(schedule={12: {"workoutId": 4012, "date": tue}}),
                      p["id"], today=today)
     assert "unclear" in out["error"] and "stays" not in out["error"], out["error"]
     ok = FakeGarmin(schedule={12: {"workoutId": 4012, "date": (monday + timedelta(days=1)).isoformat()}})
-    out = plan.apply(store, ok, p["id"], today=today)
+    out = owner_apply(store, ok, p["id"], today=today)
     assert 12 not in ok.data["schedule"] and not out.get("error"), out
 
 
@@ -833,12 +863,12 @@ def test_an_unclear_removal_is_tried_again_only_against_a_fresh_calendar(store, 
             raise TimeoutError("read timed out")
 
     g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=True)
-    plan.apply(store, g, p["id"], today=today)
+    owner_apply(store, g, p["id"], today=today)
     assert 12 not in g.data["schedule"], "it did come off"
     # Garmin hands the id to something else; the calendar can be read again.
     g.data["schedule"][12] = {"workoutId": 9999, "date": tue}
     g.data["calendar_down"] = False
-    plan.apply(store, g, p["id"], today=today)
+    owner_apply(store, g, p["id"], today=today)
     assert g.data["schedule"].get(12, {}).get("workoutId") == 9999, "someone else's entry stays"
     # ...and while the calendar cannot be read, an unclear one is not tried at all.
     g.data["calendar_down"] = True
@@ -848,9 +878,9 @@ def test_an_unclear_removal_is_tried_again_only_against_a_fresh_calendar(store, 
                           sport="running")], monday + timedelta(days=1), monday + timedelta(days=1))
     p2 = plan.propose_change(store, [{"schedule_id": 12, "action": "remove"}], today=today)
     g.data["schedule"][12] = {"workoutId": 4012, "date": tue}
-    plan.apply(store, g, p2["id"], today=today)          # unclear again: it came off
+    owner_apply(store, g, p2["id"], today=today)          # unclear again: it came off
     g.data["schedule"][12] = {"workoutId": 9999, "date": tue}
-    plan.apply(store, g, p2["id"], today=today)
+    owner_apply(store, g, p2["id"], today=today)
     assert g.data["schedule"].get(12, {}).get("workoutId") == 9999, "not tried blind"
 
 
@@ -956,13 +986,13 @@ def test_an_unclear_removal_that_did_come_off_is_recorded_as_off(store, today):
             raise TimeoutError("read timed out")
 
     g = GoneButUnclear(schedule={12: {"workoutId": 4012, "date": tue}}, calendar_down=True)
-    plan.apply(store, g, p["id"], today=today)
+    owner_apply(store, g, p["id"], today=today)
     g.data["calendar_down"] = False
-    out = plan.apply(store, g, p["id"], today=today)
+    out = owner_apply(store, g, p["id"], today=today)
     r = plan.read(p["id"], store)["replaces"][0]
     assert r["removed"] is True, (r, out.get("warnings"))
     assert not any("remove it yourself" in w for w in out.get("warnings") or []), out["warnings"]
-    plan.undo(store, g, p["id"], today=today)
+    owner_undo(store, g, p["id"], today=today)
     assert any(e["workoutId"] == 4012 for e in g.data["schedule"].values()), "undo puts it back"
 
 
@@ -980,9 +1010,9 @@ def test_undo_of_a_change_whose_new_session_may_be_on_the_calendar_puts_nothing_
             raise TimeoutError("read timed out")
 
     g = ScheduleUnclear(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
-    plan.apply(store, g, p["id"], today=today)
+    owner_apply(store, g, p["id"], today=today)
     assert plan.read(p["id"], store)["items"][0].get("schedule_unknown"), "the setup holds"
-    plan.undo(store, g, p["id"], today=today)
+    owner_undo(store, g, p["id"], today=today)
     assert not any(e["date"] == sat.isoformat() for e in g.data["schedule"].values()), g.data["schedule"]
 
 
@@ -993,7 +1023,7 @@ def test_the_mark_on_the_week_holds_when_the_record_cannot_be_written(store, tod
     fake = FakeGarmin(schedule={11: {"workoutId": 4011, "date": monday.isoformat()}})
     c1 = plan.propose_change(store, [{"schedule_id": 11, "action": "move",
                                       "day": (monday + timedelta(days=3)).isoformat()}], today=today)
-    plan.apply(store, fake, c1["id"], today=today)
+    owner_apply(store, fake, c1["id"], today=today)
     placed = plan.read(c1["id"], store)["items"][0]
 
     def broken(*a, **k):
@@ -1002,7 +1032,7 @@ def test_the_mark_on_the_week_holds_when_the_record_cannot_be_written(store, tod
     monkeypatch.setattr(store, "set_workout_schedule", broken)
     c2 = plan.propose_change(store, [{"schedule_id": placed["schedule_id"], "action": "move",
                                       "day": (monday + timedelta(days=4)).isoformat()}], today=today)
-    plan.apply(store, fake, c2["id"], today=today)
+    owner_apply(store, fake, c2["id"], today=today)
     assert plan.read(c1["id"])["items"][0].get("taken_off_by") == c2["id"]
 
 
@@ -1016,7 +1046,7 @@ def test_a_removal_left_unclear_stays_in_the_strip(store, today):
         def unschedule_workout(self, sid):
             raise TimeoutError("read timed out")
 
-    plan.apply(store, Unclear(schedule={12: {"workoutId": 4012,
+    owner_apply(store, Unclear(schedule={12: {"workoutId": 4012,
                                              "date": (monday + timedelta(days=1)).isoformat()}}),
                p["id"], today=today)
     assert [c["id"] for c in plan.changes_on_calendar(store)] == [p["id"]]
@@ -1060,12 +1090,13 @@ def test_doctor_does_not_ask_to_put_back_what_the_athlete_moved(today, capsys):
     from runspector.store import Store
 
     store = Store()                          # the database doctor reads
+    init_writer(store)                       # R1-01A: the owner set up the writer
     monday = _the_return_week(store, today)
     fri, sat = monday + timedelta(days=4), monday + timedelta(days=5)
     fake = FakeGarmin(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
     p = plan.propose_change(store, [{"schedule_id": 16, "action": "move", "day": fri.isoformat()}],
                             today=today)
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     cli.main(["doctor", "--offline"])
     out = capsys.readouterr().out
     assert "without a day" not in out, out
@@ -1074,6 +1105,6 @@ def test_doctor_does_not_ask_to_put_back_what_the_athlete_moved(today, capsys):
 def test_the_coach_sees_the_calendar_before_the_watch_has_any_data(store, today):
     """Fresh reader: with no readiness data yet the tool returned before the
     calendar - a change asked in words had no schedule id to name."""
-    monday = _the_return_week(store, today)
+    monday = _the_return_week(store, today, placed=False)   # reads only; no watch data at all
     out = tools.get_training_readiness(store)
     assert "No data yet" in out and "[schedule 11]" in out and f"Mon {monday.isoformat()}" in out, out

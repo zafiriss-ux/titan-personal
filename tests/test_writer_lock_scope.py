@@ -29,13 +29,11 @@ HELD = 0.6        # how long a "provider call" holds the lock in these tests
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    anchors = tmp_path / "anchors"
-    home.mkdir(mode=0o700)
-    anchors.mkdir(mode=0o700)
-    monkeypatch.setenv("RUNSPECTOR_HOME", str(home))
-    monkeypatch.setenv("RUNSPECTOR_RECOVERY_ANCHOR_DIR", str(anchors))
+def home(tmp_path):
+    """conftest already points RUNSPECTOR_HOME and the recovery anchor at this
+    test's own owner-only directories."""
+    home = paths.home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     return home
 
 

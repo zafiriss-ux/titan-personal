@@ -59,6 +59,12 @@ def _isolated_env(tmp_path, monkeypatch):
     # Not whatever `runcoach` the developer's own PATH holds: it would make the
     # move from runcoach-ai refuse in one test run and not in the next.
     monkeypatch.setattr(paths, "legacy_program", lambda: None)
+    # The writer's recovery anchor lives OUTSIDE the athlete home, owner-only
+    # (write_guard._anchor): one per test, so no test inherits another's epoch,
+    # and a SIBLING of tmp_path, because tests point RUNSPECTOR_HOME at tmp_path.
+    anchors = tmp_path.parent / f"{tmp_path.name}-anchors"
+    anchors.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv("RUNSPECTOR_RECOVERY_ANCHOR_DIR", str(anchors))
 
 @pytest.fixture(autouse=True)
 def _no_worker_outlives_its_test():
@@ -82,7 +88,123 @@ def _no_worker_outlives_its_test():
 
 @pytest.fixture()
 def store(tmp_path) -> Store:
-    return Store(tmp_path / "t.db")
+    """A store whose writer the owner has initialised under the current policy,
+    as every install that may write is (write_guard.initialize). Proposals filed
+    on it are sealed; nothing can be applied without a per-proposal approval."""
+    s = Store(tmp_path / "t.db")
+    init_writer(s)
+    return s
+
+
+# ── the owner's approval, test-scoped ───────────────────────────────────────
+# The ONLY way these helpers obtain an effect approval is the production one:
+# `write_guard.authorize` as principal "owner", bound to the proposal's sealed
+# revision/epoch/digest and validated against the store's CURRENT evidence. A
+# stale, changed or vetoed proposal is refused here exactly as in the app.
+
+def init_writer(store: Store) -> None:
+    from runspector import write_guard
+    write_guard.initialize(store, principal="owner", accepted_policy=write_guard.policy_digest())
+
+
+def owner_token(store: Store, proposal_id: str, action: str, *, today: date | None = None):
+    """An owner approval for `action` on `proposal_id`, decided on `today` (the
+    day the owner presses the button), or None when the guard refuses one."""
+    from runspector import plan, write_guard
+
+    p = plan.read(proposal_id, store)
+    if p is None:
+        return None
+    a = p.get("authority") or {}
+    real_today = paths.today
+    if today is not None:
+        paths.today = lambda: today
+    try:
+        return write_guard.authorize(store, proposal_id, principal="owner", action=action,
+                                     revision=a.get("revision"), epoch=a.get("epoch"),
+                                     digest=a.get("digest"))
+    except write_guard.Denied:
+        return None
+    finally:
+        paths.today = real_today
+
+
+def seed_current_evidence(store: Store, day: date) -> None:
+    """Today's athlete evidence, as a sync would have stored it before the owner
+    asks for a change: the hardening patch's own fixture values
+    (test_planning._approved_native_write) - a rested athlete whom the native
+    rules clear to run. It is test DATA, not an approval: write_guard still
+    fingerprints it, seals it into each proposal and re-checks it at apply."""
+    store.upsert_daily(make_day(day, hrv_status="BALANCED", sleep_score=82,
+                                body_battery_high=90, resting_hr=50))
+
+
+def owner_apply(store: Store, client, proposal_id: str, **kwargs) -> dict:
+    """`plan.apply` as the owner's yes for this proposal: one fresh approval per
+    call, as the app asks for one per press."""
+    from runspector import plan
+
+    token = owner_token(store, proposal_id, "apply", today=kwargs.get("today"))
+    return plan.apply(store, client, proposal_id, authorization=token, **kwargs)
+
+
+def owner_undo(store: Store, client, proposal_id: str, **kwargs) -> dict:
+    from runspector import plan
+
+    token = owner_token(store, proposal_id, "undo", today=kwargs.get("today"))
+    return plan.undo(store, client, proposal_id, authorization=token, **kwargs)
+
+
+def place_through_the_app(store: Store, day: date, kind: str, *, today: date,
+                          workout_id: int, schedule_id: int, **size) -> dict:
+    """A session this app put on the calendar EARLIER, the only way the
+    hardened app can: a proposal for `day`, approved by the owner and applied
+    through the write guard, which records the ownership and the confirmed
+    schedule receipt a later removal is checked against (write_guard.
+    owner_target). The Garmin double hands out the ids the test names, so the
+    test's own calendar and assertions keep them. Returns the applied proposal."""
+    from runspector import plan
+
+    if store.get_day(today) is None:
+        seed_current_evidence(store, today)
+    p = plan.propose(store, kind, day=day, today=today, **size)
+    placing = FakeGarmin(next_workout_ids=[workout_id], next_schedule_ids=[schedule_id])
+    out = owner_apply(store, placing, p["id"], today=today)
+    item = (out.get("items") or [{}])[0]
+    assert out.get("status") == "applied" and item.get("workout_id") == workout_id \
+        and item.get("schedule_id") == schedule_id, out
+    return out
+
+
+def owner_click(app, action: str, op: dict) -> tuple[dict, int]:
+    """The card's button as the page presses it: first the authenticated
+    owner's POST /api/plan/authorize (the real `App.authorize_proposal`, bound
+    to the proposal's sealed revision/epoch/digest), then the apply or undo
+    with the one-use authorization it returned. A refused approval is passed
+    on as nothing, so the click itself is refused as in the app."""
+    from runspector import plan
+
+    p = plan.read(str(op.get("proposal_id") or ""), app.store) or {}
+    a = p.get("authority") or {}
+    auth, _ = app.authorize_proposal({"proposal_id": op.get("proposal_id"), "action": action,
+                                      "revision": a.get("revision"), "epoch": a.get("epoch"),
+                                      "digest": a.get("digest")})
+    press = app.apply_proposal if action == "apply" else app.undo_proposal
+    return press({**op, "authorization": auth.get("authorization")})
+
+
+def owner_tool_apply(store: Store, proposal_id: str) -> str:
+    from runspector import tools
+
+    return tools.apply_workout(store, proposal_id,
+                               authorization=owner_token(store, proposal_id, "apply"))
+
+
+def owner_tool_undo(store: Store, proposal_id: str) -> str:
+    from runspector import tools
+
+    return tools.undo_workout(store, proposal_id,
+                              authorization=owner_token(store, proposal_id, "undo"))
 
 
 @pytest.fixture()
@@ -191,7 +313,8 @@ class FakeGarmin:
     def upload_workout(self, workout_json):
         import json as _json
         dto = _json.loads(workout_json) if isinstance(workout_json, str) else dict(workout_json)
-        wid = 900_000 + len(self._lib()) + 1
+        forced = self.data.get("next_workout_ids")
+        wid = forced.pop(0) if forced else 900_000 + len(self._lib()) + 1
         dto = {**dto, "workoutId": wid}
         self._lib()[wid] = dto
         return {"workoutId": wid, "workoutName": dto.get("workoutName")}
@@ -233,12 +356,25 @@ class FakeGarmin:
 
     def schedule_workout(self, workout_id, date_str):
         sched = self.data.setdefault("schedule", {})
-        sid = 500_000 + len(sched) + 1
+        forced = self.data.get("next_schedule_ids")
+        sid = forced.pop(0) if forced else 500_000 + len(sched) + 1
         sched[sid] = {"workoutId": int(workout_id), "date": date_str}
         return {"workoutScheduleId": sid}
 
     def unschedule_workout(self, scheduled_workout_id):
+        """The double's own removal primitive. The app never calls it directly
+        (garmin.OPTIONAL_CLIENT_CAPABILITIES); subclasses override it to make a
+        removal fail, and `conditional_unschedule_workout` goes through it."""
         self.data.setdefault("schedule", {}).pop(int(scheduled_workout_id), None)
+
+    def conditional_unschedule_workout(self, scheduled_workout_id, workout_id):
+        """FAKE-ONLY capability: remove the entry only if it still holds
+        `workout_id`. The real garminconnect client has no such call."""
+        entry = self.data.setdefault("schedule", {}).get(int(scheduled_workout_id))
+        if not entry or int(entry.get("workoutId") or 0) != int(workout_id):
+            return False
+        self.unschedule_workout(int(scheduled_workout_id))
+        return True
 
     def push_workout_to_device(self, workout_id=None, device_id=None):
         self.data.setdefault("pushed", []).append(int(workout_id))

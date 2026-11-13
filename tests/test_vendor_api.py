@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from conftest import FakeGarmin
+from runspector import garmin
 
 garminconnect = pytest.importorskip("garminconnect")
 
@@ -108,10 +109,35 @@ def test_the_double_offers_exactly_what_the_app_asks_of_a_client():
 
     # What the double offers beyond that has to earn its place: `delete_workout`
     # exists so a test can prove NOTHING ever calls it (there is no delete path).
-    extra = sorted(n for n in fake - expected
+    # `conditional_unschedule_workout` is read with getattr and is a capability
+    # the real library lacks (garmin.OPTIONAL_CLIENT_CAPABILITIES); the double
+    # offers it so the fake-only R1 tests can exercise the guarded removal, and
+    # `unschedule_workout` is the primitive it goes through.
+    extra = sorted(n for n in fake - expected - garmin.OPTIONAL_CLIENT_CAPABILITIES
                    if not n.startswith("_") and callable(getattr(FakeGarmin, n, None))
-                   and n not in {"upload_workout", "delete_workout"})
+                   and n not in {"upload_workout", "delete_workout", "unschedule_workout"})
     assert not extra, f"FakeGarmin offers methods the app never calls: {extra}"
+
+
+def test_the_real_library_has_no_conditional_cancellation_so_removal_is_refused():
+    """The fail-closed side of OPTIONAL_CLIENT_CAPABILITIES, against the REAL
+    client class: no conditional cancellation in the pinned library, and
+    `garmin.unschedule` refuses before it reads or touches the calendar."""
+    from runspector import write_guard
+
+    for name in garmin.OPTIONAL_CLIENT_CAPABILITIES:
+        assert not hasattr(garminconnect.Garmin, name), (
+            f"garminconnect now offers {name}: verify its semantics before relying on it")
+
+    class Real(garminconnect.Garmin):
+        def __getattribute__(self, name):
+            if name in {"get_scheduled_workouts", "get_workout_by_id", "unschedule_workout"}:
+                raise AssertionError(f"touched the calendar: {name}")
+            return super().__getattribute__(name)
+
+    client = Real.__new__(Real)
+    with pytest.raises(write_guard.Denied, match="no conditional cancellation"):
+        garmin.unschedule(client, 777)
 
 
 def test_the_web_sign_in_still_finds_the_two_step_login_in_the_library():

@@ -8,12 +8,30 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from conftest import DETAIL, FakeGarmin, make_activity, make_day, make_split, own_ids
+from conftest import (DETAIL, FakeGarmin, make_activity, make_day, make_split, owner_apply,
+                      owner_tool_apply, owner_tool_undo, owner_undo, own_ids,
+                      seed_current_evidence, init_writer, owner_click)
 from runspector import demo, garmin, sync, tools
 from runspector.models import ScheduledWorkout
 from runspector.store import CLAIM_STALE_MINUTES, Store
 from runspector.tools import _hm
 
+
+
+@pytest.fixture(autouse=True)
+def _athlete_cleared_to_run(request):
+    """These tests are about the calendar mechanics of an approved change. Their
+    athlete has synced today and is cleared to run, so the guard's evidence check
+    passes on its own terms; tests about refusals set their own evidence."""
+    if {"store", "today"} <= set(request.fixturenames) and _asks_the_owner(request.function):
+        seed_current_evidence(request.getfixturevalue("store"), request.getfixturevalue("today"))
+
+
+def _asks_the_owner(fn) -> bool:
+    """Only tests that press apply/undo get the synced athlete: the readiness
+    and summary tests here are about an EMPTY store and must stay empty."""
+    import inspect
+    return "owner_" in inspect.getsource(fn)
 
 @pytest.fixture(autouse=True)
 def _reset_sync_cooldown():
@@ -587,8 +605,13 @@ def test_a_missing_skill_file_is_an_error_not_a_shorter_rule_set(monkeypatch, tm
 
 def _seed_zones(store, today):
     """A run with Garmin zone bounds and a measured threshold, so proposals
-    carry the athlete's numbers instead of assumptions."""
-    store.upsert_activity(make_activity(9_000_000_001, today - timedelta(days=2)))
+    carry the athlete's numbers instead of assumptions.
+
+    R1-01A: the run is in the PREVIOUS week (it was two days ago). Its zone-4
+    minutes would otherwise fill this week's hard share, and the hardening
+    patch's native authority then (rightly) refuses a hard session today. The
+    zones and threshold it carries are the same."""
+    store.upsert_activity(make_activity(9_000_000_001, today - timedelta(days=8)))
     store.update_activity_detail(9_000_000_001, {**DETAIL, "splits": [], "unknown": set()})
     d = today - timedelta(days=5)
     store.upsert_daily(make_day(d))
@@ -619,7 +642,7 @@ def test_apply_uploads_schedules_pushes_verifies_and_refreshes_the_mirror(store,
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "threshold", distance_km=10).split("proposal ")[1].split()[0]
 
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "On Garmin" in out and "verified" in out, out
     p = plan.read(pid)
     (it,) = p["items"]
@@ -630,7 +653,7 @@ def test_apply_uploads_schedules_pushes_verifies_and_refreshes_the_mirror(store,
     assert [m["workout_id"] for m in mirror] == [it["workout_id"]], "Today tab sees it now"
 
     # once only - and the refusal names what is already there
-    again = tools.apply_workout(store, pid)
+    again = owner_tool_apply(store, pid)
     assert "already applied" in again and len(fake.data["library"]) == 1
     assert f"workout(s) {it['workout_id']} from {today}" in again, again
 
@@ -639,7 +662,7 @@ def test_apply_with_an_unknown_id_lists_the_open_proposals(store, today, monkeyp
     _seed_zones(store, today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FakeGarmin())
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, "p-20260101-000000-dead")
+    out = owner_tool_apply(store, "p-20260101-000000-dead")
     assert "no proposal" in out and pid in out
 
 
@@ -659,7 +682,7 @@ def test_apply_reports_a_mismatch_instead_of_hiding_it(store, today, monkeypatch
 
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: Mangling())
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "MISMATCH" in out and "recovery carries a target" in out
 
 
@@ -676,7 +699,7 @@ def test_the_write_tool_the_agent_is_denied_really_exists():
 
 def test_apply_in_demo_mode_refuses(store, monkeypatch):
     monkeypatch.setenv("RUNSPECTOR_DEMO", "1")
-    assert "Demo mode" in tools.apply_workout(store, "p-20260101-000000-dead")
+    assert "Demo mode" in owner_tool_apply(store, "p-20260101-000000-dead")
 
 
 # ── a week as one package, and the readiness swap ───────────────────────────
@@ -725,7 +748,7 @@ def test_apply_puts_the_whole_week_on_garmin_after_one_yes(store, today, monkeyp
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_week(store, start_day=today.isoformat(), days_per_week=4,
                              long_run_day="sun").split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert out.count("On Garmin:") == 4 and "verified" in out, out
     p = plan.read(pid)
     wids = plan.workouts_of(p)
@@ -734,7 +757,7 @@ def test_apply_puts_the_whole_week_on_garmin_after_one_yes(store, today, monkeyp
     assert fake.data["pushed"] == wids
     mirror = store.get_scheduled_workouts(today, today + timedelta(days=14))
     assert {m["workout_id"] for m in mirror} == set(wids), "the Today tab sees the week"
-    assert "already applied" in tools.apply_workout(store, pid) and len(fake.data["library"]) == 4
+    assert "already applied" in owner_tool_apply(store, pid) and len(fake.data["library"]) == 4
 
 
 def test_a_package_whose_first_upload_fails_stays_open_and_owns_nothing(store, today, monkeypatch):
@@ -747,7 +770,7 @@ def test_a_package_whose_first_upload_fails_stays_open_and_owns_nothing(store, t
     _seed_zones(store, today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: Down())
     pid = tools.propose_week(store, start_day=today.isoformat()).split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "upload failed" in out and "garmin is down" in out
     assert plan.read(pid)["status"] == "open" and store.own_workouts() == []
 
@@ -774,7 +797,7 @@ def test_a_swap_proposal_unschedules_the_old_entry_when_applied(store, today, mo
     pid = out.split("proposal ")[1].split()[0]
     assert plan.read(pid)["replaces"][0]["workout_id"] == 4242
 
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert 'Removed from the calendar: "VO2max 5x3"' in out and "stays in your library" in out
     assert 777 not in fake.data["schedule"], "unscheduled, not deleted"
     assert 4242 not in fake.data.get("deleted", []), "the athlete's workout is not ours to delete"
@@ -824,7 +847,7 @@ def test_two_applies_at_the_same_moment_upload_the_session_once(store, today, mo
 
     def run():
         try:
-            results.append(plan.apply(store, fake, p["id"], today=today))
+            results.append(owner_apply(store, fake, p["id"], today=today))
         except Exception as exc:    # noqa: BLE001 — a thread's failure must reach the assert
             errors.append(exc)
             both_in.abort()
@@ -862,12 +885,12 @@ def test_a_claim_is_given_back_when_the_upload_created_nothing(store, today, mon
         def upload_running_workout(self, _w):
             raise ConnectionError("garmin is down")
 
-    out = plan.apply(store, Down(), p["id"], today=today)
+    out = owner_apply(store, Down(), p["id"], today=today)
     assert "upload failed" in out["error"]
     assert store.proposal_items(p["id"]) == {}, "the claim was handed back"
 
     fake = FakeGarmin()
-    again = plan.apply(store, fake, p["id"], today=today)
+    again = owner_apply(store, fake, p["id"], today=today)
     assert not again.get("error") and plan.workouts_of(again), "the retry goes through"
 
 
@@ -889,15 +912,15 @@ def test_a_half_applied_week_is_finished_by_applying_it_again(store, today, monk
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_week(store, start_day=today.isoformat(), days_per_week=4,
                              long_run_day="sun").split("proposal ")[1].split()[0]
-    first = tools.apply_workout(store, pid)
+    first = owner_tool_apply(store, pid)
     assert first.count("On Garmin:") == 3 and "apply the proposal again" in first
 
-    second = tools.apply_workout(store, pid)
+    second = owner_tool_apply(store, pid)
     assert second.count("On Garmin:") == 4, "the missing day is picked up, the others are not"
     p = plan.read(pid)
     assert len(plan.workouts_of(p)) == 4 and len(fake.data["library"]) == 4
     assert sorted(store.proposal_items(pid)) == [0, 1, 2, 3]
-    assert "already applied" in tools.apply_workout(store, pid), "and now it is done"
+    assert "already applied" in owner_tool_apply(store, pid), "and now it is done"
 
 
 def test_a_swap_is_checked_again_at_apply_time_not_only_when_proposed(store, today, monkeypatch):
@@ -919,7 +942,7 @@ def test_a_swap_is_checked_again_at_apply_time_not_only_when_proposed(store, tod
     store.replace_scheduled_workouts([ScheduledWorkout(777, today, workout_id=5150,
                                                        title="Parkrun with friends",
                                                        sport="running")], today, today)
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "did NOT remove schedule 777" in out and "no longer shows the entry" in out
     # ...and the summary does not claim the opposite two lines higher up. The
     # first version of this test asserted only the warning, and the summary
@@ -1057,8 +1080,11 @@ class _UnscheduleRefused(FakeGarmin):
 _CLAIMS_MUST_VANISH = [
     ("schedule refused", _ScheduleRefused, ") scheduled for", "NOT scheduled"),
     ("schedule answered without an id", _ScheduleSilent, None, "no calendar id"),
-    ("watch refused the push", _PushRefused, ", pushed to the watch.", "Not pushed"),
-    ("read-back refused", _ReadBackRefused, "and verified", "could not read the workout back"),
+    # R1-01A: the hardening patch rewords these two reports (it never claims a
+    # device receipt, and names the read-back as an executable-workout check).
+    # The failure must still be reported and the affirmative claim still gone.
+    ("watch refused the push", _PushRefused, ", pushed to the watch.", "not pushed to the watch"),
+    ("read-back refused", _ReadBackRefused, "and verified", "could not read back executable workout"),
 ]
 
 
@@ -1069,7 +1095,7 @@ def test_the_summary_drops_the_claim_whose_step_failed(store, today, monkeypatch
     _seed_zones(store, today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: client())
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert expected in out, f"{label}: the failure is not reported at all\n{out}"
     if forbidden:
         assert forbidden not in out, f"{label}: the summary still claims it\n{out}"
@@ -1086,7 +1112,7 @@ def test_the_summary_drops_the_removal_claim_when_the_unschedule_failed(store, t
                                      today, today)
     pid = tools.propose_workout(store, "easy", duration_min=40,
                                 replaces_schedule_id=777).split("proposal ")[1].split()[0]
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "could not remove" in out and "Removed from the calendar" not in out
     assert f'could not remove "VO2max 5x3" from {today}' in out, "it names WHICH entry stayed"
     # A refusal proves Garmin did nothing: the entry stays open for another
@@ -1117,7 +1143,7 @@ def test_an_unschedule_that_happened_is_not_attempted_twice(store, today, monkey
     pid = tools.propose_workout(store, "easy", duration_min=40,
                                 replaces_schedule_id=777).split("proposal ")[1].split()[0]
 
-    first = tools.apply_workout(store, pid)
+    first = owner_tool_apply(store, pid)
     assert "upload failed" in first
     # The removal HAPPENED and is on the record, even though the upload after
     # it did not: the proposal file was saved before the first upload.
@@ -1126,7 +1152,7 @@ def test_an_unschedule_that_happened_is_not_attempted_twice(store, today, monkey
 
     unscheduled = []
     fake.unschedule_workout = lambda sid: unscheduled.append(sid)
-    second = tools.apply_workout(store, pid)
+    second = owner_tool_apply(store, pid)
     assert unscheduled == [], "the entry was already removed; do not touch that id again"
     assert "On Garmin" in second and "Removed from the calendar" in second
 
@@ -1143,10 +1169,10 @@ def test_a_claim_from_a_crashed_apply_is_reaped_so_the_session_can_be_written(st
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
     assert store.claim_proposal_item(p["id"], 0)
-    assert plan.apply(store, FakeGarmin(), p["id"], today=today)["items"][0]["workout_id"] is None
+    assert owner_apply(store, FakeGarmin(), p["id"], today=today)["items"][0]["workout_id"] is None
 
     _age_claims(store, p["id"], minutes=CLAIM_STALE_MINUTES + 1)
-    out = plan.apply(store, FakeGarmin(), p["id"], today=today)
+    out = owner_apply(store, FakeGarmin(), p["id"], today=today)
     assert plan.workouts_of(out) , "after the reaper the session goes up"
 
 
@@ -1162,7 +1188,7 @@ def test_an_upload_whose_answer_was_lost_keeps_its_claim_and_is_reported(store, 
 
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
-    out = plan.apply(store, LostAnswer(), p["id"], today=today)
+    out = owner_apply(store, LostAnswer(), p["id"], today=today)
     assert "unclear whether Garmin created it" in " ".join(out["warnings"])
     assert [u["proposal_id"] for u in store.unresolved_claims()] == [p["id"]]
     assert plan.pending_of(plan.read(p["id"], store), today) == 0, \
@@ -1170,7 +1196,7 @@ def test_an_upload_whose_answer_was_lost_keeps_its_claim_and_is_reported(store, 
 
     _age_claims(store, p["id"], minutes=CLAIM_STALE_MINUTES + 60)
     assert store.reap_stale_claims() == 0, "an unresolved upload is never reaped"
-    again = plan.apply(store, FakeGarmin(), p["id"], today=today)
+    again = owner_apply(store, FakeGarmin(), p["id"], today=today)
     assert not plan.workouts_of(again), "and it is not silently uploaded a second time"
 
 
@@ -1183,7 +1209,7 @@ def test_a_proposal_expires_and_is_swept_but_what_it_wrote_is_kept(store, today,
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
     wid = plan.workouts_of(plan.read(pid))[0]
 
     _age_proposal(pid, days=plan.TTL_DAYS + 1)
@@ -1229,7 +1255,7 @@ def test_a_card_run_is_refused_by_the_server_itself(store, today, monkeypatch):
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: logins.append(1))
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
     monkeypatch.setenv("RUNSPECTOR_UNATTENDED", "1")
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "unattended card run" in out and "click" in out
     assert logins == [], "it does not even reach Garmin"
     assert plan.read(pid)["status"] == "open"
@@ -1262,7 +1288,7 @@ def test_a_swap_touches_nothing_the_mirror_cannot_still_confirm(store, today, mo
                                                            title="Something", sport="running")],
                                          today, today)
 
-    out = tools.apply_workout(store, pid)
+    out = owner_tool_apply(store, pid)
     assert "did NOT remove schedule 777" in out
     assert 777 in fake.data["schedule"], "an id the mirror cannot confirm is not touched"
     assert plan.read(pid)["replaces"][0]["removed"] is False
@@ -1289,7 +1315,7 @@ def test_an_unschedule_survives_the_process_that_did_it(store, today, monkeypatc
     monkeypatch.setattr(garmin, "upload_workout",
                         lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt("killed")))
     with pytest.raises(KeyboardInterrupt):
-        plan.apply(store, fake, p["id"], today=today)
+        owner_apply(store, fake, p["id"], today=today)
 
     assert 777 not in fake.data["schedule"], "the entry really is gone from Garmin"
     assert plan.read(p["id"])["replaces"][0]["removed"] is True, "and the app knows it took it"
@@ -1331,7 +1357,7 @@ def test_a_week_that_stops_in_the_middle_is_not_reported_as_done(store, today, m
 
     _seed_zones(store, today)
     p = plan.propose_week(store, start=today, days_per_week=4, long_run_day="sun", today=today)
-    result = plan.apply(store, FailsOnTheSecond(), p["id"], today=today)
+    result = owner_apply(store, FailsOnTheSecond(), p["id"], today=today)
 
     assert len(plan.workouts_of(result)) == 3 and plan.pending_of(result) == 1
     text = plan.describe_result(result)
@@ -1363,7 +1389,7 @@ def test_the_click_reports_a_half_written_week_as_half_written(tmp_path, monkeyp
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FailsOnTheSecond())
     p = plan.propose_week(app.store, start=today, days_per_week=4, long_run_day="sun", today=today)
 
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    body, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200
     assert body["ok"] is False and body["pending"] == 1, body
     assert "Still NOT on Garmin" in body["result"]
@@ -1403,7 +1429,7 @@ def test_two_applies_race_for_the_calendar_step_and_only_one_unschedules(store, 
         return real_items(proposal_id)
 
     monkeypatch.setattr(store, "proposal_items", items)
-    threads = [threading.Thread(target=lambda: plan.apply(store, fake, p["id"], today=today))
+    threads = [threading.Thread(target=lambda: owner_apply(store, fake, p["id"], today=today))
                for _ in range(2)]
     for th in threads:
         th.start()
@@ -1434,7 +1460,7 @@ def test_a_proposal_whose_apply_died_before_saving_is_not_reported_as_waiting(st
     assert plan.open_proposals(store) == [], "it is not waiting for anything"
     assert [x["id"] for x in plan.open_proposals()] == [p["id"]], "...and without a store it is"
     # The list a mistyped id gets back offers only what is really waiting.
-    wrong = plan.apply(store, FakeGarmin(), "p-20260101-000000-dead", today=today)
+    wrong = owner_apply(store, FakeGarmin(), "p-20260101-000000-dead", today=today)
     assert p["id"] not in wrong["error"], wrong["error"]
 
 
@@ -1446,8 +1472,12 @@ def _web_app(tmp_path, monkeypatch, today):
     app.db_path = str(tmp_path / "t.db")
     app.store = Store(app.db_path)
     app.demo = False
-    app.token = None
+    # R1-01A: the owner has initialised the writer and is signed in to the
+    # page (a session token), and today's evidence is synced.
+    app.token = "test-owner-session"
     app.reset_runtime_state()
+    init_writer(app.store)
+    seed_current_evidence(app.store, today)
     _seed_zones(app.store, today)
     return app
 
@@ -1476,7 +1506,7 @@ def test_the_click_answers_502_when_nothing_reached_garmin(tmp_path, monkeypatch
             return Down()
 
     monkeypatch.setattr(garmin, "login", login)
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    body, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 502, body
     assert "error" in body and body["error"]
     assert plan.read(p["id"], app.store)["status"] == "open", "and it can be tried again"
@@ -1500,7 +1530,7 @@ def test_a_partial_write_carries_no_error_field_over_http(tmp_path, monkeypatch,
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FailsOnTheSecond())
     p = plan.propose_week(app.store, start=today, days_per_week=4, long_run_day="sun", today=today)
 
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    body, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and body["ok"] is False and body["pending"] == 1
     assert body["error"] is None, "three of four went up - that is not 'nothing happened'"
 
@@ -1566,12 +1596,12 @@ def test_a_second_click_on_a_finished_proposal_does_not_open_a_garmin_session(tm
     app = _web_app(tmp_path, monkeypatch, today)
     p = plan.propose(app.store, "vo2max", distance_km=10, today=today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FakeGarmin())
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    body, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 200 and body["ok"]
 
     logins = []
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: logins.append(1))
-    body, code = app.apply_proposal({"proposal_id": p["id"]})
+    body, code = owner_click(app, "apply", {"proposal_id": p["id"]})
     assert code == 409 and "already applied" in body["error"]
     assert logins == [], "nothing to do is decided before Garmin is contacted"
 
@@ -1645,7 +1675,7 @@ def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(st
 
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
-    first = plan.apply(store, NoCalendar(), p["id"], today=today)
+    first = owner_apply(store, NoCalendar(), p["id"], today=today)
 
     assert plan.workouts_of(first) == [900001], "the session IS in the library"
     assert plan.pending_of(first) == 1, "...and it is not done"
@@ -1655,7 +1685,7 @@ def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(st
     # The resume gives it a day instead of uploading it a second time.
     fake = FakeGarmin(library=dict(first and {}))
     fake.data["library"] = {900001: {"workoutName": "VO2max 5x4 min", "workoutId": 900001}}
-    second = plan.apply(store, fake, p["id"], today=today)
+    second = owner_apply(store, fake, p["id"], today=today)
     assert plan.pending_of(second) == 0
     assert plan.workouts_of(second) == [900001], "no second upload"
     assert second["items"][0]["schedule_id"]
@@ -1692,7 +1722,7 @@ def _race(store, fake, proposal_id, today, monkeypatch, threads=2):
 
     def run():
         try:
-            plan.apply(store, fake, proposal_id, today=today)
+            owner_apply(store, fake, proposal_id, today=today)
         except Exception as exc:                        # noqa: BLE001
             errors.append(exc)
             gate.abort()
@@ -1746,7 +1776,7 @@ def test_every_claimed_step_of_an_apply_happens_exactly_once(store, today, monke
                 raise ConnectionError("calendar is down")
 
         p = plan.propose(store, "vo2max", distance_km=10, today=today)
-        plan.apply(store, NoCalendar(), p["id"], today=today)   # uploaded, no day
+        owner_apply(store, NoCalendar(), p["id"], today=today)   # uploaded, no day
         fake = FakeGarmin()
         fake.data["library"] = {900001: {"workoutName": "VO2max 5x4 min", "workoutId": 900001}}
         real_schedule = fake.schedule_workout
@@ -1769,17 +1799,17 @@ def test_undo_takes_the_session_off_the_calendar_and_leaves_the_workout(store, t
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
     wid = plan.workouts_of(plan.read(pid, store))[0]
     assert store.get_scheduled_workouts(today, today), "it is on the calendar"
 
-    out = tools.undo_workout(store, pid)
+    out = owner_tool_undo(store, pid)
     assert "Taken off the calendar: 1 session" in out and "stay in your Garmin library" in out
     assert fake.data["schedule"] == {}, "the calendar entry is gone"
     assert wid in fake.data["library"], "the workout itself is not"
     assert store.get_scheduled_workouts(today, today) == [], "and the mirror agrees"
     assert plan.pending_of(plan.read(pid, store)) == 1, "so the proposal has work again"
-    assert "is on the calendar any more" in tools.undo_workout(store, pid), "undone already"
+    assert "is on the calendar any more" in owner_tool_undo(store, pid), "undone already"
 
 
 def test_undo_puts_the_proposal_back_within_reach_of_a_second_apply(store, today, monkeypatch):
@@ -1791,10 +1821,10 @@ def test_undo_puts_the_proposal_back_within_reach_of_a_second_apply(store, today
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
-    tools.undo_workout(store, pid)
+    owner_tool_apply(store, pid)
+    owner_tool_undo(store, pid)
 
-    again = tools.apply_workout(store, pid)
+    again = owner_tool_apply(store, pid)
     assert "On Garmin" in again and "scheduled for" in again
     assert len(fake.data["library"]) == 1, "the workout was NOT uploaded a second time"
     assert plan.pending_of(plan.read(pid, store)) == 0
@@ -1810,7 +1840,7 @@ def test_undo_leaves_alone_what_this_app_did_not_upload(store, today, monkeypatc
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "vo2max", distance_km=10).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
 
     # The app forgets it ever made this one - as if the athlete had.
     p = plan.read(pid, store)
@@ -1818,7 +1848,7 @@ def test_undo_leaves_alone_what_this_app_did_not_upload(store, today, monkeypatc
     with __import__("sqlite3").connect(store.path) as conn:
         conn.execute("DELETE FROM runcoach_workouts WHERE workout_id = ?", (wid,))
 
-    out = tools.undo_workout(store, pid)
+    out = owner_tool_undo(store, pid)
     assert "not one this app uploaded" in out and "left alone" in out
     assert fake.data["schedule"], "the entry is still there"
 
@@ -1829,10 +1859,10 @@ def test_undo_on_something_that_was_never_applied_says_so(store, today, monkeypa
     _seed_zones(store, today)
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: FakeGarmin())
     p = plan.propose(store, "easy", duration_min=40, today=today)
-    out = tools.undo_workout(store, p["id"])
+    out = owner_tool_undo(store, p["id"])
     assert "nothing of this proposal is on the calendar" in out
     assert "any more" not in out, "it was never there - not 'no longer'"
-    assert "nothing to take back" in tools.undo_workout(store, "p-20260101-000000-dead")
+    assert "nothing to take back" in owner_tool_undo(store, "p-20260101-000000-dead")
 
 
 def test_undo_is_refused_in_a_card_run_like_every_other_write(store, today, monkeypatch):
@@ -1840,7 +1870,7 @@ def test_undo_is_refused_in_a_card_run_like_every_other_write(store, today, monk
     logins = []
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: logins.append(1))
     monkeypatch.setenv("RUNSPECTOR_UNATTENDED", "1")
-    out = tools.undo_workout(store, "p-20260101-000000-dead")
+    out = owner_tool_undo(store, "p-20260101-000000-dead")
     assert "unattended card run" in out
     assert logins == [], "it does not even reach Garmin"
 
@@ -1900,9 +1930,9 @@ def test_a_lost_answer_to_scheduling_never_schedules_the_session_twice(store, to
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
 
-    first = tools.apply_workout(store, pid)
+    first = owner_tool_apply(store, pid)
     assert "apply the proposal again" not in first, first
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
     entries = [s for s in fake.data.get("schedule", {}).values()]
     assert len(entries) == 1, f"scheduled {len(entries)} times: {entries}"
     assert store.unresolved_claims(), "doctor must ask the athlete to look at the calendar"
@@ -1930,8 +1960,8 @@ def test_a_refused_scheduling_call_is_still_retried(store, today, monkeypatch):
     fake = Refusing()
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
+    owner_tool_apply(store, pid)
     assert len(fake.data.get("schedule", {})) == 1
     assert plan.read(pid)["items"][0]["schedule_id"]
 
@@ -1949,7 +1979,7 @@ def test_a_proposal_for_a_day_that_has_passed_is_not_applied(store, today, monke
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
     later = today + timedelta(days=3)
-    out = plan.apply(store, fake, pid, today=later)
+    out = owner_apply(store, fake, pid, today=later)
     assert out.get("error") and "past" in out["error"], out
     assert f"in the past ({today})" in out["error"], "it names the day"
     assert not fake.data.get("library"), "nothing may be uploaded for a day that is gone"
@@ -2090,7 +2120,7 @@ def test_a_request_that_was_being_sent_when_the_process_died_is_never_reaped(sto
     store.mark_proposal_item_sending(p["id"], 0)
     _age_claims(store, p["id"], minutes=CLAIM_STALE_MINUTES + 1)
     fake = FakeGarmin()
-    out = plan.apply(store, fake, p["id"], today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
     assert not fake.data.get("library"), "uploaded a second time"
     assert [u["proposal_id"] for u in store.unresolved_claims()] == [p["id"]]
     assert "Still NOT on Garmin" not in plan.describe_result(out)
@@ -2142,17 +2172,17 @@ def test_taking_a_swap_back_off_puts_the_replaced_session_back(store, today, mon
                                      today, today)
     pid = tools.propose_workout(store, "easy", duration_min=40,
                                 replaces_schedule_id=777).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
     assert [s["workoutId"] for s in fake.data["schedule"].values()] != [4242]
 
-    out = tools.undo_workout(store, pid)
+    out = owner_tool_undo(store, pid)
     on_today = [s["workoutId"] for s in fake.data["schedule"].values()
                 if s["date"] == today.isoformat()]
     assert on_today == [4242], f"the planned session is not back: {fake.data['schedule']}"
     assert "VO2max 5x3" in out and "back" in out.lower(), out
 
     # Undone twice is still undone once: the session is not put back again.
-    tools.undo_workout(store, pid)
+    owner_tool_undo(store, pid)
     assert [s["workoutId"] for s in fake.data["schedule"].values()].count(4242) == 1
 
 
@@ -2168,15 +2198,15 @@ def test_a_swap_undone_and_applied_again_swaps_again(store, today, monkeypatch):
                                      today, today)
     pid = tools.propose_workout(store, "easy", duration_min=40,
                                 replaces_schedule_id=777).split("proposal ")[1].split()[0]
-    tools.apply_workout(store, pid)
-    tools.undo_workout(store, pid)
-    out = tools.apply_workout(store, pid)
+    owner_tool_apply(store, pid)
+    owner_tool_undo(store, pid)
+    out = owner_tool_apply(store, pid)
     on_today = sorted(s["workoutId"] for s in fake.data["schedule"].values()
                       if s["date"] == today.isoformat())
     assert 4242 not in on_today and len(on_today) == 1, f"{fake.data['schedule']} / {out}"
     assert "Removed from the calendar" in out
     # ...and the cycle holds a second time round.
-    tools.undo_workout(store, pid)
+    owner_tool_undo(store, pid)
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4242]
 
 
@@ -2221,7 +2251,7 @@ def test_a_week_with_a_day_gone_by_still_writes_the_days_ahead(store, today):
     days = sorted(date.fromisoformat(it["day"]) for it in p["items"])
     later = days[0] + timedelta(days=1)
     fake = FakeGarmin()
-    out = plan.apply(store, fake, p["id"], today=later)
+    out = owner_apply(store, fake, p["id"], today=later)
     assert not out.get("error"), out["error"]
     assert len(fake.data["library"]) == sum(1 for d in days if d >= later)
     assert f"{days[0]} skipped: that day is in the past" in out["warnings"]
@@ -2239,7 +2269,7 @@ def test_sessions_another_apply_holds_are_skipped_and_the_rest_go_up(store, toda
     store.mark_proposal_item_unknown(pid, 0)
     store.claim_proposal_item(pid, 1)
     fake = FakeGarmin()
-    out = plan.apply(store, fake, pid, today=today)
+    out = owner_apply(store, fake, pid, today=today)
 
     assert len(fake.data["library"]) == 2, "sessions 3 and 4"
     said = " ".join(out["warnings"])
@@ -2266,11 +2296,11 @@ def test_an_apply_killed_while_the_upload_was_on_the_wire_never_uploads_it_again
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
     with pytest.raises(_ProcessKilled):
-        plan.apply(store, DiesMidUpload(), p["id"], today=today)
+        owner_apply(store, DiesMidUpload(), p["id"], today=today)
 
     _age_claims(store, p["id"], minutes=CLAIM_STALE_MINUTES + 1)
     fake = FakeGarmin()
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     assert not fake.data.get("library"), "uploaded a second time"
     assert [u["proposal_id"] for u in store.unresolved_claims()] == [p["id"]]
 
@@ -2284,11 +2314,11 @@ def test_a_resume_gives_every_uploaded_session_its_day(store, today):
 
     p = _week(store, today)
     down = NoCalendar()
-    first = plan.apply(store, down, p["id"], today=today)
+    first = owner_apply(store, down, p["id"], today=today)
     assert len(plan.workouts_of(first)) == 4 and plan.pending_of(first, today) == 4
 
     fake = FakeGarmin(library=down.data["library"])
-    second = plan.apply(store, fake, p["id"], today=today)
+    second = owner_apply(store, fake, p["id"], today=today)
     assert plan.pending_of(second, today) == 0, plan.describe_result(second)
     assert len(fake.data["schedule"]) == 4 and len(fake.data["library"]) == 4
 
@@ -2298,7 +2328,7 @@ def test_a_calendar_step_another_apply_holds_is_left_to_it(store, today):
 
     fake, p = _swap(store, today, (777, 4242, "VO2max 5x3"))
     store.claim_proposal_item(p["id"], plan.REPLACES_CLAIM_INDEX)
-    out = plan.apply(store, fake, p["id"], today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
     assert 777 in fake.data["schedule"]
     assert "being handled by another apply - nothing was removed here" in " ".join(out["warnings"])
 
@@ -2314,7 +2344,7 @@ def test_a_swap_entry_that_changed_is_left_and_the_next_one_is_still_removed(sto
         [ScheduledWorkout(777, today, workout_id=5555, title="Strength", sport="running"),
          ScheduledWorkout(778, today, workout_id=4343, title="Tempo 3x10", sport="running")],
         today, today)
-    out = plan.apply(store, fake, p["id"], today=today)
+    out = owner_apply(store, fake, p["id"], today=today)
     assert 777 in fake.data["schedule"] and 778 not in fake.data["schedule"]
     assert 'did NOT remove schedule 777 ("VO2max 5x3")' in " ".join(out["warnings"])
 
@@ -2329,10 +2359,10 @@ def test_undo_finds_a_session_whose_apply_never_saved_the_file(store, today):
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
     fake = FakeGarmin()
-    plan.apply(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
     paths.write_json_atomic(plan._path(p["id"]), p)     # the file as it was before
 
-    out = plan.undo(store, fake, p["id"], today=today)
+    out = owner_undo(store, fake, p["id"], today=today)
     assert out["undone"] == 1 and fake.data["schedule"] == {}, out.get("error")
 
 
@@ -2349,8 +2379,8 @@ def test_undoing_a_swap_whose_removal_failed_does_not_put_the_entry_on_twice(sto
             super().unschedule_workout(scheduled_workout_id)
 
     fake, p = _swap(store, today, (777, 4242, "VO2max 5x3"), client=KeepsThatOne)
-    plan.apply(store, fake, p["id"], today=today)
-    out = plan.undo(store, fake, p["id"], today=today)
+    owner_apply(store, fake, p["id"], today=today)
+    out = owner_undo(store, fake, p["id"], today=today)
     assert out["undone"] == 1 and out["restored"] == []
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4242]
 
@@ -2370,7 +2400,7 @@ def test_undo_of_a_week_leaves_the_one_session_it_must_and_takes_off_the_rest(st
 
     p = _week(store, today)
     fake = FakeGarmin()
-    applied = plan.apply(store, fake, p["id"], today=today)
+    applied = owner_apply(store, fake, p["id"], today=today)
     sids = [it["schedule_id"] for it in applied["items"]]
     first = applied["items"][0]
     if trouble == "not ours":
@@ -2394,7 +2424,7 @@ def test_undo_of_a_week_leaves_the_one_session_it_must_and_takes_off_the_rest(st
 
         fake.unschedule_workout = refuse_the_first
 
-    out = plan.undo(store, fake, p["id"], today=today)
+    out = owner_undo(store, fake, p["id"], today=today)
     assert set(fake.data["schedule"]) == {sids[0]}, trouble
     assert out["undone"] == 3
     assert said in " ".join(out["warnings"])
@@ -2404,8 +2434,8 @@ def test_undo_a_day_later_does_not_put_back_a_session_whose_day_has_passed(store
     from runspector import plan
 
     fake, p = _swap(store, today, (777, 4242, "VO2max 5x3"))
-    plan.apply(store, fake, p["id"], today=today)
-    out = plan.undo(store, fake, p["id"], today=today + timedelta(days=1))
+    owner_apply(store, fake, p["id"], today=today)
+    out = owner_undo(store, fake, p["id"], today=today + timedelta(days=1))
     assert 4242 not in [s["workoutId"] for s in fake.data["schedule"].values()]
     assert f'"VO2max 5x3" on {today} is not put back - that day is past' in out["warnings"]
 
@@ -2422,11 +2452,11 @@ def test_a_mirror_that_cannot_be_refreshed_is_said_not_hidden(store, today, monk
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
     fake = FakeGarmin()
     monkeypatch.setattr(garmin, "fetch_scheduled_workouts", down)
-    applied = plan.apply(store, fake, p["id"], today=today)
+    applied = owner_apply(store, fake, p["id"], today=today)
     assert plan.workouts_of(applied)
     assert any(w.startswith("calendar mirror not refreshed (ConnectionError)")
                for w in applied["warnings"])
-    undone = plan.undo(store, fake, p["id"], today=today)
+    undone = owner_undo(store, fake, p["id"], today=today)
     assert undone["undone"] == 1
     assert "calendar mirror not refreshed (ConnectionError)" in undone["warnings"]
 

@@ -1080,7 +1080,7 @@ def apply_workout(store: Store, proposal_id: str, authorization: str | None = No
     if os.environ.get("RUNSPECTOR_DEMO"):
         return "Demo mode has no Garmin account to write to - run with real data and a login."
     if plan.read(proposal_id) is None:
-        return plan.apply(store, None, proposal_id)["error"]
+        return plan.missing_proposal_error(store, proposal_id)
     try:
         client = garmin.login()
     except Exception as exc:  # noqa: BLE001 — a tool returns text, never an exception
