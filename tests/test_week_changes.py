@@ -470,12 +470,12 @@ def test_a_removal_undone_can_be_made_again(store, today, monkeypatch):
     owner_click(app, "apply", {"proposal_id": p["id"]})
     out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], "put back is a success"
-    assert plan.read(p["id"], store)["status"] == "open", "undone: it can be made again"
+    # R1-01A BC-3 / D4: a confirmed undo closes the proposal ("undone"); the
+    # same removal is asked for again as a new proposal. Applying the old one
+    # is refused, and the session stays on the calendar exactly once.
+    assert plan.read(p["id"], store)["status"] == "undone", "undone: closed, not open again"
     out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
-    # R1-01A BC-3: the put-back entry has a new calendar id, so the sealed
-    # removal no longer matches and is refused; it has to be asked for again.
-    # The session stays on the calendar exactly once.
-    assert code == 409 and "content changed" in out["error"], out
+    assert code == 409 and "undone and is closed" in out["error"], out
     assert [s["workoutId"] for s in fake.data["schedule"].values()].count(4011) == 1
 
 

@@ -149,6 +149,17 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             "workouts": plan.workouts_of(p),
             "pending": plan.pending_of(p),
             "warnings": list(p.get("warnings") or [])[:5]}
+    # R1-01A D1/D2/D4: what the configured Garmin adapter can really do. No
+    # button is offered for an effect it is known not to support.
+    from .. import garmin
+    can_cancel = garmin.can_cancel_safely()
+    view["can_undo"] = can_cancel or not any(
+        it.get("schedule_id") for it in (p.get("items") or []) if isinstance(it, dict))
+    if view["status"] == "open" and p.get("replaces") and not can_cancel:
+        view["unsupported"] = (f"{garmin.CANNOT_CANCEL}. Make this change in Garmin Connect "
+                               f"yourself.")
+    if view["status"] == "undone":
+        view["undone_at"] = str(p.get("undone_at") or "")
     if p.get("change") is True:
         # The athlete's own change: the coach's word on it, kept apart from
         # the steps so the page can put it next to the button.

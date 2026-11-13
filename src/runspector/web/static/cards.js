@@ -506,6 +506,21 @@ export function renderProposal(p, opts = {}) {
   const pending = Number(p.pending || 0);
   // An old day Garmin would not take off (nothing happened): another try.
   const retryOff = Number(p.retry_off || 0);
+  // R1-01A D4: a confirmed undo closes the proposal - no button writes again.
+  if (p.status === "undone") {
+    return `<div class="card-proposal" data-proposal="${esc(p.id)}">
+      <pre class="proposal-steps">${esc(p.preview || "")}</pre>
+      <span class="pill">Undone${p.undone_at ? ` · ${esc(p.undone_at)}` : ""}</span>
+      <p class="note">This change was undone and is closed. To have it again, ask for it
+        again - that makes a new proposal for you to approve.</p></div>`;
+  }
+  // R1-01A D2: a change that needs an entry taken off, on a Garmin connection
+  // that cannot do that safely, is never shown as something to press.
+  if (p.unsupported) {
+    return `<div class="card-proposal" data-proposal="${esc(p.id)}">
+      <pre class="proposal-steps">${esc(p.preview || "")}</pre>
+      <p class="note proposal-warn">! ${esc(p.unsupported)}</p></div>`;
+  }
   const applied = p.status === "applied" && pending === 0 && !retryOff;
   const partial = p.status === "applied" && (pending > 0 || retryOff > 0);
   const can = opts.canApply !== false;
@@ -522,7 +537,11 @@ export function renderProposal(p, opts = {}) {
   const byCoach = change && p.filed_by === "coach";
   // The way back exists as soon as anything is on Garmin, not only once all
   // of it is: a half-applied week used to offer "add the rest" and no undo.
-  const undo = `<button type="button" class="btn btn-quiet" data-undo="${esc(p.id)}"
+  // Without a safe cancellation on this Garmin connection there is no undo to
+  // offer (R1-01A D4): say where to do it instead.
+  const undo = p.can_undo === false
+    ? `<span class="note">To take it off, use Garmin Connect - this app cannot do that safely.</span>`
+    : `<button type="button" class="btn btn-quiet" data-undo="${esc(p.id)}"
                data-arm-label="Sure? ${change ? "Your calendar goes back" : "It comes off the calendar"}"${
                  can ? "" : " disabled"}
                title="Cancel from Garmin Connect; the library copy remains and offline watch state is unknown">
@@ -550,7 +569,10 @@ export function renderProposal(p, opts = {}) {
              opts.applyHint ? esc(opts.applyHint) : "needs a Garmin login"}</span>`}`;
   // The safety net, next to the button that writes: what changes, and that
   // it can be taken back. Said only while there is something left to write.
-  const net = applied ? "" : change
+  const net = applied ? "" : p.can_undo === false
+    ? `<div class="note proposal-net">Only what is listed above goes to Garmin. This app cannot
+       take it off again on your Garmin connection; you can remove it in Garmin Connect.</div>`
+    : change
     ? `<div class="note proposal-net">Only what is listed above changes on your Garmin calendar.
        "Undo the change" puts it back as it was; workouts stay in your Garmin library.</div>`
     : `<div class="note proposal-net">Only what is listed above goes to

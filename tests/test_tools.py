@@ -1824,8 +1824,10 @@ def test_undo_takes_the_session_off_the_calendar_and_leaves_the_workout(store, t
     assert fake.data["schedule"] == {}, "the calendar entry is gone"
     assert wid in fake.data["library"], "the workout itself is not"
     assert store.get_scheduled_workouts(today, today) == [], "and the mirror agrees"
-    assert plan.pending_of(plan.read(pid, store)) == 1, "so the proposal has work again"
-    assert "is on the calendar any more" in owner_tool_undo(store, pid), "undone already"
+    # R1-01A BC-3 / D4: a confirmed, complete undo closes the proposal. It is
+    # not offered again as work, and a second undo is refused outright.
+    assert plan.read(pid, store)["status"] == "undone"
+    assert "proposal was undone and is closed" in owner_tool_undo(store, pid), "undone already"
 
 
 def test_undo_puts_the_proposal_back_within_reach_of_a_second_apply(store, today, monkeypatch):
@@ -1840,10 +1842,13 @@ def test_undo_puts_the_proposal_back_within_reach_of_a_second_apply(store, today
     owner_tool_apply(store, pid)
     owner_tool_undo(store, pid)
 
+    # R1-01A BC-3 / D4: a confirmed undo closes the proposal; it is not applied
+    # again (a new proposal is). Kept: nothing is uploaded a second time.
     again = owner_tool_apply(store, pid)
-    assert "On Garmin" in again and "scheduled for" in again
+    assert "undone and is closed" in again and "On Garmin" not in again, again
     assert len(fake.data["library"]) == 1, "the workout was NOT uploaded a second time"
-    assert plan.pending_of(plan.read(pid, store)) == 0
+    assert fake.data["schedule"] == {}, "and nothing went back on the calendar"
+    assert plan.read(pid, store)["status"] == "undone"
 
 
 def test_undo_leaves_alone_what_this_app_did_not_upload(store, today, monkeypatch):
@@ -2224,13 +2229,12 @@ def test_a_swap_undone_and_applied_again_swaps_again(store, today, monkeypatch):
     out = owner_tool_apply(store, pid)
     on_today = sorted(s["workoutId"] for s in fake.data["schedule"].values()
                       if s["date"] == today.isoformat())
-    # R1-01A BC-3: the undo put the hard session back under a NEW calendar id,
-    # which changes the sealed content of the swap; the guard refuses to apply
-    # it again ("executable proposal content changed") - a fresh proposal is
-    # needed. The hazard this test guards holds: never both on the day, and no
+    # R1-01A BC-3 / D4: the confirmed undo closed the swap ("undone"), so the
+    # guard refuses to apply it again - a fresh proposal is needed. (It would
+    # also be refused as changed content: the put-back entry has a new id.) The hazard this test guards holds: never both on the day, and no
     # claim that the hard one is gone.
     assert on_today == [4242], f"{fake.data['schedule']} / {out}"
-    assert "Removed from the calendar" not in out and "content changed" in out, out
+    assert "Removed from the calendar" not in out and "undone and is closed" in out, out
 
 
 # ── one session that goes wrong does not take the others with it ────────────

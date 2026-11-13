@@ -344,6 +344,10 @@ RESTORE_CLAIM_INDEX = -2
 
 #: Per-item facts `apply` learns and `describe_result` reports. Merged onto the
 #: file at the end, so a concurrent apply cannot erase them.
+#: Why an undone proposal is not applied or undone again (R1-01A D4).
+UNDONE_WORDS = ("this change was undone on {when} and is closed - it is not applied again. "
+                "Ask for it again to get a new proposal to approve")
+
 _ITEM_FACTS = ("workout_id", "schedule_id", "pushed", "verified", "upload_unknown",
                "schedule_unknown")
 
@@ -363,6 +367,11 @@ def _reconcile(store: Store, p: dict) -> dict:
         # would hand the stale one back from the file.
         if it.get("workout_id") in scheduled:
             it["schedule_id"] = scheduled[it["workout_id"]]
+    if p.get("undone_at"):
+        # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
+        # or entries say afterwards makes the proposal executable again.
+        p["status"] = "undone"
+        return p
     if not p["items"]:
         # A change that only takes sessions off has nothing to upload: it is
         # applied while an entry it took off is off, and open again once undo
@@ -451,6 +460,11 @@ def _refuse_unless_removable(store: Store, entry: dict) -> None:
     sessions on one day (R1-01A). Checked after the reasons a caller gives
     first (a past day, no workout behind it), so those keep their words."""
     from . import write_guard
+    if not garmin.can_cancel_safely():
+        # R1-01A D2: known before any approval is asked for. Never turned into
+        # an additional session instead of the swap that was asked for.
+        raise ValueError(f"{garmin.CANNOT_CANCEL}. Take \"{entry.get('title')}\" on "
+                         f"{entry.get('day')} off or move it in Garmin Connect yourself")
     if not write_guard.removable(store, int(entry["schedule_id"]), entry.get("workout_id")):
         raise ValueError(f"schedule {entry['schedule_id']} (\"{entry.get('title')}\" on "
                          f"{entry.get('day')}) was not put on the calendar by this app, so the "
@@ -1339,6 +1353,8 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
     # applies writing the same file can lose each other's ids, and the file is
     # also what a stale reader saw. Reconcile before deciding anything.
     _reconcile(store, p)
+    if p.get("status") == "undone":
+        return {**p, "error": UNDONE_WORDS.format(when=p.get("undone_at"))}
     pending = [i for i, it in enumerate(p["items"])
                if not _is_placed(it) and not it.get("taken_off_by")]
     # A removal Garmin refused is work left too - also once the new session
@@ -1630,12 +1646,21 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     if p is None:
         return {"id": proposal_id, "status": "unknown",
                 "error": f"no proposal {proposal_id} - nothing to take back"}
+    _reconcile(store, p)
+    if p.get("status") == "undone":
+        return {**p, "error": UNDONE_WORDS.format(when=p.get("undone_at"))}
     placed = [it for it in p["items"] if it.get("schedule_id")]
     to_restore = [r for r in p.get("replaces", []) if r.get("removed") and not r.get("restored")
                   and r.get("workout_id")]
     if not placed and not to_restore:
         return {**p, "error": ("nothing of this proposal is on the calendar"
                                + (" any more" if p.get("status") == "applied" else ""))}
+    if placed and not garmin.can_cancel_safely(type(client)):
+        # R1-01A D1/D4: taking a session off needs a safe conditional
+        # cancellation. Refused whole and up front - nothing is half undone.
+        return {**p, "error": f"{garmin.CANNOT_CANCEL}. Take it off in Garmin Connect yourself; "
+                              f"this change stays as it is"}
+    wanted_restore = len(to_restore)
 
     ours = {w["workout_id"] for w in store.own_workouts() if w["workout_id"]}
     warnings: list[str] = []
@@ -1698,6 +1723,15 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         warnings.append(f"calendar mirror not refreshed ({type(exc).__name__})")
 
     out = _finish(store, proposal_id, p, warnings)
+    # R1-01A D4: "undone" only for a confirmed, complete undo: every placed
+    # session taken off and every entry the change took off put back. A
+    # partial, refused or unclear undo stays as it was ("applied").
+    complete = removed == len(placed) and len(restored) == wanted_restore \
+        and not any(r.get("restored") == "unknown" for r in out.get("replaces") or [])
+    if complete and out.get("id"):
+        out["undone_at"] = _now().isoformat(timespec="seconds")
+        out["status"] = "undone"
+        paths.write_authority_json(_path(proposal_id), out, store.path)
     out["undone"] = removed
     out["restored"] = restored
     return out
@@ -1757,8 +1791,10 @@ def describe_undo(p: dict) -> str:
         return p["error"]
     n = p.get("undone", 0)
     lines = [f"Taken off the calendar: {n} session(s). The workout(s) stay in your Garmin "
-             f"library, so applying this proposal again puts them back on a day."
-             if n else "Nothing was taken off the calendar."]
+             f"library." if n else "Nothing was taken off the calendar."]
+    if p.get("status") == "undone":
+        lines.append("This change is undone and closed. To have it again, ask for it again: "
+                     "that makes a new proposal for you to approve.")
     lines.extend(f"Put back on the calendar: \"{r.get('title')}\" on {r['day']} - the session "
                  f"the swap had replaced." for r in p.get("restored") or [])
     lines.extend(f"  ! {w}" for w in p.get("warnings", []))

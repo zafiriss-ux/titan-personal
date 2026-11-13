@@ -934,6 +934,30 @@ def schedule(client, workout_id: int, day: date) -> int | None:
 OPTIONAL_CLIENT_CAPABILITIES = frozenset({"conditional_unschedule_workout"})
 
 
+def adapter_class():
+    """The client class the app writes through: what `login` builds. The
+    capability contract below is read from this class, never by calling Garmin
+    (R1-01A D2). Tests that write through a test double point this at it."""
+    from garminconnect import Garmin
+    return Garmin
+
+
+def can_cancel_safely(adapter=None) -> bool:
+    """True only if the adapter offers the atomic conditional cancellation the
+    write guard requires (`write_guard.owner_target`). False for the pinned
+    garminconnect: every removal, swap, move and undo-by-removal is refused
+    before it is filed or offered (D1, D2). No remote call is made."""
+    cls = adapter if adapter is not None else adapter_class()
+    return callable(getattr(cls, "conditional_unschedule_workout", None))
+
+
+#: What the athlete is told when a change needs an entry taken off and the
+#: adapter cannot do that safely.
+CANNOT_CANCEL = ("this Garmin connection has no safe way to take a calendar entry off "
+                 "(no conditional cancellation), so the app does not remove, swap or move "
+                 "entries")
+
+
 def unschedule(client, schedule_id: int) -> None:
     from .write_guard import effect, owner_target, Denied
     conditional = getattr(client, "conditional_unschedule_workout", None)

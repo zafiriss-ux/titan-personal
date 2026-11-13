@@ -55,6 +55,12 @@ def _isolated_env(tmp_path, monkeypatch):
     # test says otherwise; and not the developer's own config folder.
     from runspector.web import agent
     monkeypatch.setattr(agent, "settings_can_stay_unread", lambda **_: True)
+    # R1-01A D2: the write path is exercised through FakeGarmin, which offers
+    # the conditional cancellation the pinned garminconnect lacks, so filing a
+    # removal is checked against THAT adapter's capability contract. Tests of
+    # the real adapter's refusal put the real class back (`real_adapter`).
+    from runspector import garmin as _garmin
+    monkeypatch.setattr(_garmin, "adapter_class", lambda: FakeGarmin)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     # Not whatever `runcoach` the developer's own PATH holds: it would make the
     # move from runcoach-ai refuse in one test run and not in the next.
@@ -127,6 +133,18 @@ def owner_token(store: Store, proposal_id: str, action: str, *, today: date | No
         return None
     finally:
         paths.today = real_today
+
+
+@pytest.fixture
+def real_adapter(monkeypatch):
+    """The capability contract of the pinned garminconnect client, the one
+    `garmin.login` builds - not the test double's."""
+    from runspector import garmin
+    import garminconnect
+
+    monkeypatch.setattr(garmin, "adapter_class", lambda: garminconnect.Garmin)
+    assert not garmin.can_cancel_safely()
+    return garminconnect.Garmin
 
 
 def owner_refusal(store: Store, proposal_id: str, action: str, *, today: date) -> str | None:

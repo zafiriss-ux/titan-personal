@@ -15,6 +15,8 @@ import os
 import secrets
 import shutil
 import sqlite3
+import sys
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, UTC
 from pathlib import Path
@@ -24,8 +26,35 @@ from . import paths
 class Denied(ValueError):
     pass
 
-_held = contextvars.ContextVar('writer_locks', default=frozenset())
 _permit = contextvars.ContextVar('writer_permit', default=None)
+# Who actually holds each writer lock of this process: (pid, db path) ->
+# (thread, asyncio task). A ContextVar alone is copied into new threads (with
+# thread_inherit_context) and into asyncio tasks, which then believed they held
+# the lock. Ownership is decided here, never by an inherited marker (R1-01A D6).
+_owners = {}
+_owners_guard = threading.Lock()
+
+def _who():
+    task=None
+    asyncio=sys.modules.get('asyncio')
+    if asyncio is not None:
+        try:task=asyncio.current_task()
+        except RuntimeError:task=None
+    return (threading.get_ident(), id(task) if task is not None else None)
+
+class _Permit(tuple):
+    """The effect approval `controlled` hands to the code it runs, bound to the
+    process, thread and asyncio task that were granted it. A copied context
+    carries the object, never the right to use it."""
+    def __new__(cls, store, proposal_id, action, grant, today):
+        return super().__new__(cls, (store, proposal_id, action, grant, today, os.getpid(), _who()))
+
+def _current_permit(missing='native writer bypass: no active effect approval'):
+    permit=_permit.get()
+    if permit is None:raise Denied(missing)
+    if permit[5]!=os.getpid():raise Denied('effect approval cannot cross a process fork')
+    if permit[6]!=_who():raise Denied('effect approval cannot pass to another thread or task')
+    return permit[:5]
 
 def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
@@ -52,10 +81,15 @@ def _lock_path(path):
 @contextmanager
 def lock_for(path):
     db=Path(path).resolve()
-    path_key=str(db);key=(os.getpid(),path_key)
-    if key in _held.get():
+    path_key=str(db);key=(os.getpid(),path_key);me=_who()
+    with _owners_guard:owner=_owners.get(key)
+    if owner==me:
         yield
         return
+    if owner is not None and owner[0]==me[0]:
+        # Another asyncio task of THIS thread holds it: blocking on flock here
+        # would block the holder too. Refuse instead of deadlocking or sharing.
+        raise Denied('writer lock is held by another task on this thread')
     directory=db.parent
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     st=directory.stat()
@@ -69,7 +103,7 @@ def lock_for(path):
         if st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode & 0o077:
             raise Denied('unsafe writer lock alias or permissions')
         fcntl.flock(fd,fcntl.LOCK_EX)
-        token=_held.set(_held.get() | {key})
+        with _owners_guard:_owners[key]=me
         try:
             if not os.environ.get('RUNSPECTOR_RECOVERY_ANCHOR_DIR') and db.is_file():
                 # Local-only, uninitialized Store usage remains supported.
@@ -83,7 +117,7 @@ def lock_for(path):
                 finally:connection.close()
             yield
         finally:
-            _held.reset(token)
+            with _owners_guard:_owners.pop(key,None)
             fcntl.flock(fd,fcntl.LOCK_UN)
 
 def _atomic(path, value):
@@ -248,6 +282,8 @@ def _validate(store, p, action, *, today):
     a=p.get('authority') or {}
     if (action=='apply' and a.get('revision')!=row['revision']) or a.get('epoch')!=row['epoch'] or a.get('policy')!=row['policy']:
         raise Denied('stale proposal revision/epoch/policy')
+    if p.get('status')=='undone' or p.get('undone_at'):
+        raise Denied('proposal was undone and is closed')
     if a.get('digest')!=_hash(intent(p)): raise Denied('executable proposal content changed')
     if action=='apply':
         from . import snapshot,logic,planning
@@ -296,7 +332,7 @@ def controlled(action):
                        or grant['principal']!=row['owner'] or grant['revision']!=row['revision'] \
                        or grant['epoch']!=row['epoch'] or grant['digest']!=_hash(intent(p)):
                         raise Denied('missing, used, stale or unauthorized effect approval')
-                    ctx=_permit.set((store,proposal_id,action,grant,today,os.getpid()))
+                    ctx=_permit.set(_Permit(store,proposal_id,action,grant,today))
                     try: result=fn(store,client,proposal_id,**kwargs)
                     finally:
                         _permit.reset(ctx)
@@ -310,10 +346,7 @@ def controlled(action):
 @contextmanager
 def effect(operation, evidence=None):
     from . import plan
-    permit=_permit.get()
-    if permit is None:raise Denied('native writer bypass: no active effect approval')
-    store,pid,action,grant,today,process=permit
-    if process!=os.getpid():raise Denied('effect approval cannot cross a process fork')
+    store,pid,action,grant,today=_current_permit()
     p=plan.read(pid,store)
     row=_validate(store,p,action,today=today)
     if action=='undo' and operation in ('upload','schedule','device_push_request'):
@@ -362,10 +395,7 @@ def removable(store, schedule_id, workout_id):
                and json.loads(r['evidence']).get('workout_id')==wid for r in receipts)
 
 def owner_target(client,schedule_id):
-    permit=_permit.get()
-    if permit is None:raise Denied('native cancellation bypass')
-    store,pid,_,_,today,process=permit
-    if process!=os.getpid():raise Denied('effect approval cannot cross a process fork')
+    store,pid,_,_,today=_current_permit('native cancellation bypass')
     from . import plan,garmin
     p=plan.read(pid,store)
     expected={int(i['schedule_id']):i.get('workout_id') for i in p['items'] if i.get('schedule_id')}
