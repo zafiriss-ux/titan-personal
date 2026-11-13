@@ -20,7 +20,7 @@ pinned checkout after copying.
 
 | Path | Reason |
 |---|---|
-| `.github/` | Upstream workflows hold upstream secrets, GitHub-hosted runners and release jobs. TITAN CI is written fresh for the ephemeral self-hosted runner. |
+| `.github/` | Upstream workflows hold upstream secrets, GitHub-hosted runners and release jobs. TITAN CI is written fresh (see CI below). |
 | `.claude/`, `.githooks/`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` | Upstream maintainer process; not TITAN governance. |
 | `docs/`, `README.md`, `server.json` | Promotional pages, media, fonts and registry metadata: excluded pending a rights decision (handoff ARCHITECTURE-CONTRACTS, import classification). |
 | `evals/` | Drives live AI-provider calls; out of R1 scope. |
@@ -65,3 +65,19 @@ CPython 3.15.2 built locally from the official python.org source.
 | Executable SHA-256 | `a3d2b02e…08ff3f` for this local build only. The source checksum verifies the source, not this executable |
 
 A python-build-standalone binary with a matching publisher digest was also downloaded during intake. It was **not** used and is not part of the evidence: it is not a python.org artifact.
+
+## CI
+
+`.github/workflows/ci.yml` runs on a standard GitHub-hosted `ubuntu-24.04` runner, approved by the Owner on 2026-11-13 for the period the repository is public. The originally planned ephemeral self-hosted runner could not be registered from the development environment.
+
+| Property | How |
+|---|---|
+| Triggers | `pull_request` (opened, synchronize, reopened) and `push` to `main`. No `pull_request_target`, `workflow_run`, schedule or manual dispatch |
+| Token | `permissions: contents: read`; checkout with `persist-credentials: false`; no secrets |
+| Actions | pinned by commit SHA |
+| Runtime | CPython 3.15.2 built in the job from the python.org tarball; SHA-256 above; Sigstore verified **online** for `hugo@python.org` / `https://github.com/login/oauth` |
+| Tooling | `sigstore` and `uv` from `ci/tools-requirements.txt` (`--require-hashes`); project dependencies from `uv.lock` (`uv sync --frozen`). The build packages from the Ubuntu archive are not version-pinned |
+| Isolation | `sudo` creates the network namespace only; `scripts/titan_offline.sh` drops to the runner uid before any test code, proves outbound connects fail and clears the environment. A separate self-test step checks this before the tests |
+| Visibility | The job is not started while the repository is private. A job queued earlier fails on an anonymous visibility check. A fork pull request fails before checkout |
+
+**A skipped, cancelled, queued or missing run is never a pass.** GitHub reports a job skipped by its `if:` as successful for required checks, so R1 acceptance requires a *completed* run of `offline-tests` with every step executed and conclusion `success` on the exact candidate commit, plus the JUnit counts from that run.

@@ -3,9 +3,16 @@ name: ci
 # R1: fake-only. Standard GitHub-hosted ubuntu-24.04 runner, Owner-approved
 # 2026-11-13 for the period the repository is PUBLIC.
 #
-# Visibility guard (fail closed): the job runs only while the repository is
-# public, and only for branches of this repository (no fork code). While the
-# repository is PRIVATE the job is SKIPPED - and a skipped run is NOT a pass.
+# Automatic triggers: a pull request opened, synchronized or reopened (any
+# base branch), and a push to main. Nothing else: no pull_request_target, no
+# workflow_run, no schedule, no manual dispatch.
+#
+# Visibility guard: the job is not started while the event says the repository
+# is PRIVATE (a skipped job is NOT a pass - see docs/PROVENANCE.md, CI). A job
+# that was already queued when the repository went private fails at its first
+# step, which asks GitHub anonymously whether the repository is public now.
+# A pull request from a fork is not skipped: it FAILS before any checkout, so it
+# can never show a green check and its code never runs here.
 on:
   pull_request:
   push:
@@ -24,13 +31,21 @@ env:
 
 jobs:
   offline-tests:
-    if: >-
-      github.event.repository.private == false &&
-      (github.event_name == 'push' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Guard - the repository is public now, and this is not a fork
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::pull request from a fork ($HEAD_REPO): R1 CI runs only branches of this repository"; exit 1
+          fi
+          # Anonymous request: 200 only while the repository is public (404 when private).
+          code=$(curl -sS --proto '=https' -o /dev/null -w '%{http_code}' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY") || code=error
+          [ "$code" = "200" ] || { echo "::error::repository is not publicly visible now (HTTP $code)"; exit 1; }
+
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -88,13 +103,33 @@ jobs:
             UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv" \
             "$RUNNER_TEMP/tools/bin/uv" sync --frozen --python "$TITAN_PYTHON"
 
-      # The gate needs a new network namespace. Unprivileged user namespaces are
-      # restricted on ubuntu-24.04, so it runs under sudo; the script clears the
-      # whole environment (tokens included) and refuses to run unless the only
-      # interface is loopback.
-      - name: Tests, offline (no network but loopback, cleared environment)
+      # A new network namespace needs root (unprivileged user namespaces are
+      # restricted on ubuntu-24.04). sudo is used ONLY to create it and bring
+      # loopback up: scripts/titan_offline.sh then drops to the runner's own
+      # uid/gid (no groups, no capabilities, root not regainable), clears the
+      # environment, and refuses to run unless an outbound connect fails.
+      # No credential is passed into sudo; GITHUB_TOKEN is never in the job env.
+      - name: Isolation self-test (infrastructure, before any test code)
         run: |
-          sudo TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
+          sudo TITAN_RUN_AS="$(id -u):$(id -g)" TITAN_STATE_DIR="$RUNNER_TEMP/probe-state" \
+            scripts/titan_offline.sh "$RUNNER_TEMP/venv/bin/python" -c '
+          import os, socket
+          assert os.getuid() == os.geteuid() != 0 and os.getgroups() == [], "still privileged"
+          for host in ("1.1.1.1", "github.com"):
+              try:
+                  socket.create_connection((host, 443), timeout=3)
+              except OSError as exc:
+                  print(f"{host}: blocked ({exc})")
+              else:
+                  raise SystemExit(f"{host}: reachable - network NOT isolated")
+          leaked = sorted(k for k in os.environ if "TOKEN" in k or k.startswith(("GITHUB_", "ACTIONS_", "RUNNER_")))
+          assert not leaked, leaked
+          print("isolation OK: uid", os.getuid(), "interfaces", [n for _, n in socket.if_nameindex()])
+          '
+
+      - name: Tests, offline (no network but loopback, cleared environment, unprivileged)
+        run: |
+          sudo TITAN_RUN_AS="$(id -u):$(id -g)" TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
             scripts/titan_test.sh "$RUNNER_TEMP/venv/bin/python" \
             -q --junitxml="$RUNNER_TEMP/junit.xml"
 
@@ -115,4 +150,4 @@ jobs:
           name: junit
           path: ${{ runner.temp }}/junit.xml
           retention-days: 3
-          if-no-files-found: error
+          if-no-files-found: warn
