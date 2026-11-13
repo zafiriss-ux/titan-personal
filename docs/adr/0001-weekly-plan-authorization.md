@@ -1,16 +1,20 @@
 # ADR 0001: Weekly plan approval versus daily execution authorization
 
-- **Status:** PROPOSED. Not approved. Nothing here is implemented.
-- **Date:** 2026-11-13
+- **Status:** DIRECTION DECIDED, IMPLEMENTATION NOT AUTHORIZED.
+  Owner decision D3 (2026-11-13) chose Option B as the target, with the
+  changes below, reached through Option C first. Neither stage is authorized
+  for implementation by this ADR or by R1-01A. Nothing here is implemented.
+- **Date:** 2026-11-13 (proposed); revised the same day for D3.
 - **Scope:** R1-01A behaviour question BC-2 (`tests/TITAN_BEHAVIOUR_CHANGES.md`).
-- **Current behaviour (kept until the Owner decides):** fail closed. An approval
-  is bound to an evidence fingerprint that includes the date
+- **Current behaviour (kept until a stage is authorized):** fail closed. An
+  approval is bound to an evidence fingerprint that includes the date
   (`write_guard._fingerprint`). A proposal approved on one day cannot be applied
   or undone on a later day; a new proposal and a new approval are needed.
 
 ## Context
 
-What the code does today (verified in the source on `c4559f4`):
+What the code does today (verified in the source on `c4559f4`, unchanged in
+later R1-01A commits except where noted):
 
 - An approval is a one-shot grant (`writer_grants`) for one proposal, one action
   (`apply` or `undo`), one sealed content digest, one writer revision and
@@ -24,12 +28,14 @@ What the code does today (verified in the source on `c4559f4`):
   `unknown` and blocks policy upgrades until reconciled.
 - With the pinned Garmin library (garminconnect 0.3.20) the app **cannot
   remove** a calendar entry: the library has no conditional cancellation, so
-  `owner_target` refuses every removal (BC-1). A session placed on the watch
-  stays there unless the athlete removes it in Garmin Connect.
+  `owner_target` refuses every removal (BC-1, Owner decision D1). Since D2 such
+  proposals are refused when filed. A session placed on the watch stays there
+  unless the athlete removes it in Garmin Connect.
+- Since D4, a confirmed, complete undo closes a proposal (`undone`, terminal).
 
-The last point matters most for this decision. If a whole week is placed on
-Sunday and the athlete falls ill on Tuesday, the app can no longer take
-Thursday's hard session off. Today it can only say so.
+The no-removal point matters most. If a whole week is placed on Sunday and the
+athlete falls ill on Tuesday, the app cannot take Thursday's hard session off.
+It can only say so.
 
 ## Problem
 
@@ -39,103 +45,131 @@ Thursday's hard session off. Today it can only say so.
    pain, poor recovery, or a changed profile.
 3. Sessions already placed cannot be withdrawn by the app (real adapter).
 
-## Requirements for any option
+## Options considered
 
-- R1. A grant names exactly what it licenses: the sealed session list (kind,
-  day, size), for this athlete, under this policy. Nothing else.
-- R2. Plan acceptance (the athlete agrees with the plan) is separate from
-  permission to cause an external effect (upload, schedule, cancel).
-- R3. Every external effect re-checks daily readiness and safety for the
-  session's own day, with today's evidence, inside the writer lock.
-- R4. Vetoes (illness, injury, pain check-in, readiness decision below the
-  session's intensity, missing current evidence) refuse the effect and
-  **revoke** the remaining grant. They never only postpone it.
-- R5. A material change revokes the grant: any change to the sealed content,
-  the athlete profile, the writer policy, the owner, or the writer epoch.
-- R6. A grant expires at the end of the plan's last day (in the athlete's
-  configured time zone, `RUNSPECTOR_TZ`, stored as UTC bounds) and at most 7 days after approval. The Owner can
-  revoke it at any time.
-- R7. A day that has passed is never executed or undone. A partially executed
-  week keeps per-session claims; a resumed apply touches only sessions whose
-  day is still ahead and whose claim is free.
-- R8. Grants, revocations and every effect are durable in the database and
-  covered by the external recovery anchor, as today. A crash mid-effect leaves
-  `unknown`, never a retry, exactly as today.
-- R9. An uncertain provider outcome blocks further effects on that session
-  until reconciliation, as today.
+- **A, day-bound grant (status quo).** Strongest per effect; poor for weekly
+  plans; with the real adapter the whole week is still placed at once.
+- **B, bounded weekly grant with daily revalidation and just-in-time
+  placement.** One approval per week; each placement re-checks that day.
+- **C, plan acceptance plus a one-tap daily execution approval.** Acceptance
+  carries no authority; each training day gets a normal day-bound grant for
+  that one session.
 
-## Options
+The full comparison is in this file's history (revision of 2026-11-13, before
+D3).
 
-### Option A: keep the day-bound grant (status quo)
+## Decision (Owner D3)
 
-Approval valid only on the day it is given; re-propose otherwise.
+Target: **Option B with modifications**, reached in two stages. Neither stage
+is authorized by this ADR. Each needs its own authorized R1 unit.
 
-- Security: strongest. Every effect is backed by an approval given with that
-  day's evidence.
-- Implementation: none.
-- Usability: poor for weekly plans. A week approved late on Sunday and applied
-  on Monday, or any undo after midnight, needs a new proposal. With the real
-  adapter, all sessions are placed at once, so a later safety change cannot be
-  acted on by the app anyway.
+### Stage 1: Option C, just-in-time placement
 
-### Option B: bounded weekly grant, daily revalidation, just-in-time placement (recommended)
+- The athlete **accepts** the week. Acceptance is a record of agreement with
+  the plan and carries no authority to cause any external effect.
+- A session is placed **on its own training day by default**, after that day's
+  safety check passes, with a one-tap day-bound grant for that one session
+  (today's mechanism, unchanged).
+- The whole week is never scheduled ahead.
+- Placement runs only when the athlete opens the app or asks. No unattended or
+  background placement (that is an R1-01B default-deny matter and needs its own
+  approval).
 
-The athlete approves the week once. The grant (R1, R6) licenses placing each
-listed session, and only that session, no earlier than the day before its own
-day. Each placement runs the full daily check for that session (R3). A veto or
-material change revokes the rest of the grant (R4, R5) and produces a new
-proposal for the remaining days, which needs a new approval.
+### Stage 2: Option B, bounded weekly grant
 
-- The evidence fingerprint is split. The **authority** part (sealed content,
-  profile, policy, owner, epoch) is bound to the grant. The **safety** part
-  (daily metrics, check-ins, decision) is not bound; it is re-evaluated at each
-  effect and can only refuse, never extend.
-- Placement is on demand (when the app is opened, or the athlete asks) in R1.
-  A background scheduler that places sessions unattended is outside R1-01A and
-  would need its own approval (it belongs to the R1-01B default-deny boundary).
-- Undo of a placed session stays limited by BC-1: with the real adapter the app
-  cannot remove it. Just-in-time placement makes that limit matter much less,
-  because a future hard session is not on the watch until the day before.
-- Security: close to A for each effect (daily check on each one), with a wider
-  window of authority (up to 7 days), bounded by scope, expiry, automatic
-  revocation and the Owner's revocation.
-- Implementation: moderate. New grant columns (scope list, not-before/expiry,
-  revoked_at, reason); split fingerprint; per-session placement in
-  `plan.apply`; revocation on veto; migration; tests for every requirement,
-  including midnight boundaries and a crash between placement steps.
-- Usability: one approval per week; one-tap or automatic placement per day;
-  a new prompt only when something changed.
+Only after Stage 1 has run and an independent review has passed.
 
-### Option C: plan acceptance plus a one-tap daily execution approval
+- The athlete approves the week once. The grant licenses placing each listed
+  session, and only that session, on its own day, after that day's check.
+- **Window:** at most 7 consecutive 24-hour periods from the moment of
+  approval, and never past the end of the plan's last day (in the athlete's
+  time zone, `RUNSPECTOR_TZ`, stored as UTC bounds). Whichever ends first
+  ends the grant.
 
-The athlete accepts the week (no external authority). Each day that has a
-session, the app asks one question: "Put today's session on the watch?"
-That answer is a normal day-bound grant for that one session.
+### A plan approved before its first training day
 
-- Security: as strong as A per effect; acceptance carries no authority.
-- Implementation: smaller than B. Acceptance is a new record type without
-  authority; the daily grant reuses today's mechanism unchanged.
-- Usability: one tap per training day, but no repeated review of the plan.
-  Works well with the real adapter's no-removal limit, since nothing is placed
-  ahead.
+Resolved as follows, so that the plan stays usable and the window never
+grows:
 
-## Recommendation
+1. Acceptance can be given at any time while the plan is valid. It carries no
+   authority, so it has no window.
+2. The authority grant is not issued with an early acceptance. The app asks for
+   it (one tap, showing the unchanged sealed session list) no earlier than the
+   start of the day before the first training day.
+3. The 7 × 24-hour clock starts when that grant is given, not when the plan was
+   accepted. A grant can therefore never reach past approval + 7 × 24 hours, and
+   never past the plan's last day.
+4. Sessions that fall after the grant ends need a new grant, shown the same
+   way. If the sealed content changed, they need a new proposal.
 
-**Option B**, delivered in two steps, with C as the fall-back if the Owner
-prefers no standing authority at all:
+Stage 1 needs none of this: each grant is day-bound.
 
-1. First (smaller, could follow R1-01A): just-in-time per-session placement
-   with the existing day-bound grant, which is Option C. This alone removes the
-   "whole week placed on Sunday" risk while the adapter cannot remove entries.
-2. Then: the bounded weekly grant of Option B on top, once the requirements
-   above have tests.
+## Required controls (both stages, tested before either is authorized)
 
-Neither step is authorized by this ADR. The current fail-closed behaviour stays
-until the Owner records a decision.
+1. **Scope.** A grant names exactly what it licenses: the sealed session list
+   (kind, day, size), for this athlete, under this policy, and nothing else.
+2. **Acceptance separate from authority.** Agreeing with a plan never permits
+   an upload, schedule or cancel.
+3. **Durable authorization, revocation and expiry.** Grants, their
+   not-before and expiry bounds, revocations and their reasons are stored in
+   the database and covered by the external recovery anchor, as today. The
+   Owner can revoke at any time.
+4. **Daily safety.** Every effect re-checks readiness and safety for the
+   session's own day, with that day's evidence, inside the writer lock.
+5. **Vetoes.** Illness, injury, a pain check-in, a readiness decision below the
+   session's intensity, or missing current evidence refuse the effect and
+   **revoke** the rest of the grant. They never only postpone it.
+6. **Missing, stale or contradictory evidence** is treated as a veto: refuse
+   and revoke.
+7. **Material change.** Any change to the sealed content, the athlete profile,
+   the writer policy, the owner or the writer epoch revokes the grant.
+8. **No past-day execution.** A day that has passed is never executed or
+   undone.
+9. **Per-session claims.** A partly executed week keeps a claim per session; a
+   resumed placement touches only sessions whose day is still ahead and whose
+   claim is free.
+10. **Idempotent recovery.** A crash mid-effect leaves `unknown`, never an
+    automatic retry, exactly as today.
+11. **Fail-closed reconciliation.** An uncertain provider outcome blocks
+    further effects on that session until reconciled.
 
-## Decision needed from the Owner
+## Veto, revocation and what is already on the watch
 
-- Choose A, B (with the two steps) or C as the target behaviour.
-- Confirm the maximum grant window (proposed: end of plan, at most 7 days).
-- Confirm the vetoes in R4 are complete, or add to them.
-- Assign the work to an authorized R1 unit; it is not part of R1-01A.
+- A veto blocks the effect and revokes the remaining grant. A new proposal for
+  the remaining days needs a new approval.
+- **Revocation is not rollback.** It stops future effects. It does not remove
+  anything already placed, and the app never shows a completed Garmin operation
+  as undone.
+- When a veto or revocation leaves a session on the watch that should not be
+  done, the app warns the athlete as soon as it knows, names the session and
+  day, and tells them to remove it in Garmin Connect (the app cannot, D1).
+- Revalidation cannot stop an athlete from following a workout already on the
+  watch. The app does not claim it can.
+
+## Trade-off: placement time, watch sync and convenience
+
+- **Same-day placement (the default)** uses the freshest evidence: the check
+  runs on the training day itself. The cost is that the watch must sync after
+  placement before the run. An athlete who runs early, before opening the app,
+  will not have the session on the watch.
+- **Placement the day before** would be more convenient for early runs, but the
+  check would then use the previous day's evidence, and the session would sit
+  on the watch overnight where the app cannot take it off. Stage 1 does not
+  offer it. Allowing it later is an Owner decision.
+- Either way, the app tells the athlete when a session is placed and that the
+  watch needs to sync.
+
+## Not decided here
+
+- Implementation of either stage, its schema migration and its tests.
+- Any background or unattended placement.
+- Removal, swap or move with the real adapter (D1: needs a provider
+  assessment and its own Owner decision).
+
+## Decision log
+
+- 2026-11-13 proposed: Options A, B, C; recommendation B via C.
+- 2026-11-13 Owner D3: Option B target with the modifications above; Stage 1 =
+  Option C with same-day default placement; Stage 2 window at most 7 × 24 hours
+  and within the plan; independent review before Stage 2; implementation
+  deferred and not authorized.

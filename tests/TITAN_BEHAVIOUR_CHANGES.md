@@ -56,9 +56,33 @@ not a Garmin guarantee.
 | `test_week_changes.py::test_what_cannot_be_changed_says_why` | Replacing a foreign entry is refused, with the reason |
 | `test_week_changes.py::test_a_second_copy_taken_off_leaves_the_first_ones_record` | Removing a second copy the athlete placed in Connect is refused; the original's record still stands |
 
-**Review question:** the athlete cannot use the app to swap out or remove a
-session they scheduled through Garmin Connect, even of an app-made workout.
-With the real adapter, the app cannot remove any entry at all.
+**Owner decisions D1 and D2 (2026-11-13):**
+- D1 keeps the strict contract above. With the real adapter, removal,
+  replacement and move stay disabled. The app never falls back to the
+  unconditional `DELETE`, never treats a read followed by a delete as atomic,
+  and never presents the fake client's conditional cancellation as a Garmin
+  capability. This is a temporary R1 limitation; a feature that needs
+  cancellation needs its own provider assessment and Owner decision.
+- D2: the capability is declared, not discovered. `garmin.can_cancel_safely()`
+  looks at the adapter class for `conditional_unschedule_workout` and makes no
+  Garmin call. Without it, a proposal that removes, swaps or moves an entry is
+  refused **when it is filed**, before any approval, with the reason and a
+  pointer to Garmin Connect (`plan._refuse_unless_removable`,
+  `garmin.CANNOT_CANCEL`). A swap is refused whole; it is never filed as an
+  extra session. Additive proposals are filed as before. The checks at apply
+  time stay. A swap filed before this change is shown without an apply button
+  (`unsupported` in the card view).
+- Effect on the athlete: with the real adapter the app can add sessions but not
+  take one off, swap it or move it. A session on the watch stays until the
+  athlete removes it in Garmin Connect. This is why BC-2 placement should be
+  just in time (ADR 0001).
+- Effect on scheduling: a week's sessions should not be placed far ahead
+  (ADR 0001, Stage 1). Effect on recovery: no cancellation is ever attempted
+  with the real adapter, so no removal can end `unknown`; placements still can,
+  and are reconciled as before. Effect on UX: the athlete is told what the app
+  cannot do and where to do it.
+- Tests: `tests/test_capability_and_lifecycle.py` (removal, swap, move and
+  additive cases, the pinned client's shape, the legacy open swap).
 
 ## BC-2: an approval is bound to the day
 
@@ -78,8 +102,9 @@ undo approval), and nothing is written.
 | `test_week_changes.py::test_a_move_whose_new_day_passed_leaves_the_old_day_on` | Whole change refused. Both old days stay |
 | `evals/sim.py` check, and `test_simulation.py::test_the_profile_and_late_yes_expectations_can_fail` | A late yes must be refused and must write nothing |
 
-**Review question:** a week approved on Sunday cannot be finished on Monday, and
-a change cannot be undone after midnight. Both need a new proposal.
+**Owner decision D3 (2026-11-13):** the day-bound behaviour stays in R1-01A.
+The target (Option C first, then a bounded Option B) is in
+`docs/adr/0001-weekly-plan-authorization.md`. Neither stage is authorized.
 
 ## BC-3: an undone change cannot be applied again
 
@@ -92,9 +117,33 @@ same proposal again ("executable proposal content changed").
 | `test_tools.py::test_a_swap_undone_and_applied_again_swaps_again` | Re-apply refused. The hard session is on the day exactly once, and no removal is claimed |
 | `test_week_changes.py::test_a_removal_undone_can_be_made_again` | Re-apply refused (409). The session is on the calendar exactly once |
 
-**Review question (UX defect candidate):** after an undo, the card still offers
-"Put on watch", and pressing it fails with a technical message. Either close the
-proposal on undo, or translate the refusal into "ask for this change again".
+**Owner decision D4 (2026-11-13), Option A, implemented:** a confirmed,
+complete undo closes the proposal. Its status becomes `undone` and `undone_at`
+is recorded; this is terminal.
+- "Complete" means every placed session was taken off and every removed one
+  was put back, with no outcome `unknown`. A partial, failed, refused or unclear
+  undo keeps the proposal's state and is never called undone.
+- `write_guard._validate` refuses any approval for an undone proposal ("proposal
+  was undone and is closed"), before the digest check. `plan.apply` and
+  `plan.undo` refuse it too. Grants are never reused.
+- History is kept: the proposal file, its receipts and `writer_events` stay.
+- The card shows an "Undone" state with no buttons. Where the adapter cannot
+  cancel safely, undo of a placed session is refused up front and the card
+  shows a note instead of the undo button.
+- Regeneration (Option B) is deferred.
+
+Tests migrated under D4 (the no-duplicate assertions are kept):
+
+| Test | Change |
+|---|---|
+| `test_tools.py::test_undo_takes_the_session_off_the_calendar_and_leaves_the_workout` | Status is `undone`; a second undo is refused as closed |
+| `test_tools.py::test_undo_puts_the_proposal_back_within_reach_of_a_second_apply` | A second apply is refused as closed; nothing goes back on the calendar |
+| `test_tools.py::test_a_swap_undone_and_applied_again_swaps_again` | Re-apply refused as closed |
+| `test_week_changes.py::test_a_removal_undone_can_be_made_again` | Status `undone`; re-apply refused (409) as closed |
+
+New tests: `tests/test_capability_and_lifecycle.py` (successful, failed and
+uncertain undo, stale re-application, web buttons, card state). Checked by
+mutation: with the D2 and D4 code disabled, 8 of the 14 fail.
 
 ## BC-4: concurrent applies are serialised
 
@@ -104,6 +153,32 @@ meet at the claim.
 | Test | Change |
 |---|---|
 | `test_tools.py::test_two_applies_at_the_same_moment_upload_the_session_once` | Both threads are released together before the apply, not at the claim. Exactly one upload, one claim and one session (kept). The loser says "already applied" or "another apply" |
+
+## BC-5: the writer lock is re-entered only by its actual holder (D6)
+
+Before, re-entry was decided by a `ContextVar` marker. A thread started with a
+copied context (`contextvars.copy_context().run`, and so
+`asyncio.to_thread`) inherited the marker and passed the lock without holding
+it. The effect approval handed to controlled code travelled the same way.
+
+Now (`write_guard.lock_for`, `_who`, `_Permit`, `_current_permit`):
+- the lock records its holder as (thread id, asyncio task) per database key in
+  this process, and only that holder re-enters;
+- another task on the holder's thread is refused ("writer lock is held by
+  another task on this thread") rather than sharing the lock or deadlocking;
+- an effect approval is bound to the process id and the holder; it is refused in
+  a copied context, in another thread or task, and after a fork;
+- the holder entry is removed in `finally`, so an exception frees the lock.
+Other processes are still kept out by the `flock`, as before.
+
+Tests: `tests/test_writer_context.py` (7). Four failed before the fix.
+No upstream assertion changed.
+
+## Recorded safety harness (D5)
+
+The 98 recorded safety cases now run in the gate from `tests/safety/`. Path
+plumbing only; no assertion changed. Origin, hashes and changes:
+`tests/safety/README.md`.
 
 ## Wording only
 
