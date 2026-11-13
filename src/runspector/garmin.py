@@ -1125,7 +1125,14 @@ def verify(spec, dto: dict) -> list[str]:
 
     def enum(value, id_field, key_field, mapping):
         if not isinstance(value, dict): raise ValueError('required enum missing')
-        by_id = mapping.get(value.get(id_field))
+        # An id that is present must be one this mapping knows, as a plain
+        # int: an unknown id (2 = cycling) beside a known key, or a bool
+        # (True == 1), is a contradictory DTO, never silently ignored (G1).
+        raw_id = value.get(id_field)
+        if raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, int)
+                                   or raw_id not in mapping):
+            raise ValueError('unknown or invalid enum id')
+        by_id = mapping.get(raw_id) if raw_id is not None else None
         by_key = str(value.get(key_field) or '').lower()
         if by_key and by_key not in mapping.values(): raise ValueError('unsupported enum key')
         if by_id and by_key and by_id != by_key: raise ValueError('conflicting enum id/key')

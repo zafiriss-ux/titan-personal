@@ -758,3 +758,38 @@ def test_r2_02_top_level_sport_is_verified_and_digested():
     assert garmin.content_digest(absent) != garmin.content_digest(dto)
     cycling = {**dto, "sportType": {"sportTypeId": 2, "sportTypeKey": "cycling"}}
     assert garmin.content_digest(cycling) != garmin.content_digest(dto)
+
+
+@pytest.mark.parametrize("where,value", [
+    ("sport", {"sportTypeId": 2, "sportTypeKey": "running"}),
+    ("sport", {"sportTypeId": True, "sportTypeKey": ""}),
+    ("sport", {"sportTypeId": "1", "sportTypeKey": "running"}),
+    ("step", {"stepTypeId": 9, "stepTypeKey": "interval"}),
+    ("target", {"workoutTargetTypeId": 2, "workoutTargetTypeKey": "no.target"}),
+    ("target", {"workoutTargetTypeId": True, "workoutTargetTypeKey": "no.target"}),
+    ("end", {"conditionTypeId": 1, "conditionTypeKey": "time"}),
+])
+def test_r2_02_verify_refuses_an_unknown_enum_id_beside_a_known_key(where, value):
+    """G1: an id that is present must be a known plain int, whatever the key says."""
+    spec = planning.build_session("easy", duration_min=40)
+    dto = {**garmin.to_running_workout(spec).to_dict(), "workoutId": 1}
+    assert garmin.verify(spec, dto) == []
+    seg, step = dto["workoutSegments"][0], dto["workoutSegments"][0]["workoutSteps"][0]
+    if where == "sport":
+        seg["sportType"] = value
+    elif where == "step":
+        step["stepType"] = value
+    elif where == "target":
+        step["targetType"] = value
+    else:
+        step["endCondition"] = value
+    assert garmin.verify(spec, dto), (where, value)
+
+
+def test_r2_02_verify_keeps_id_only_and_key_only_enums():
+    spec = planning.build_session("easy", duration_min=40)
+    dto = {**garmin.to_running_workout(spec).to_dict(), "workoutId": 1}
+    seg, step = dto["workoutSegments"][0], dto["workoutSegments"][0]["workoutSteps"][0]
+    seg["sportType"], step["endCondition"] = {"sportTypeId": 1}, {"conditionTypeKey": "time"}
+    step["targetType"] = {"workoutTargetTypeId": 1, "workoutTargetTypeKey": None}
+    assert garmin.verify(spec, dto) == []
