@@ -735,9 +735,14 @@ def test_a_change_whose_new_day_passed_is_not_undone_into_a_double(store, today)
     p = plan.propose_change(store, [{"schedule_id": 16, "action": "move", "day": thu.isoformat()}],
                             today=today)
     owner_apply(store, fake, p["id"], today=today)
-    owner_undo(store, fake, p["id"], today=fri)
+    before = dict(fake.data["schedule"])
+    out = owner_undo(store, fake, p["id"], today=fri)
     assert not any(s["date"] == sat.isoformat() for s in fake.data["schedule"].values()), \
         fake.data["schedule"]
+    # R1-01A BC-2: the undo approval is day-bound, so the undo a day later is
+    # refused outright and the calendar is left exactly as the apply left it.
+    assert out.get("status") == "blocked" and out.get("error"), out
+    assert fake.data["schedule"] == before, fake.data["schedule"]
 
 
 def test_an_unclear_put_back_is_no_quiet_success(store, today, monkeypatch):

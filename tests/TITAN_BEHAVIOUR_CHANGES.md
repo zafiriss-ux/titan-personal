@@ -52,6 +52,7 @@ undo approval), and nothing is written.
 | `test_tools.py::test_undo_a_day_later_does_not_put_back_a_session_whose_day_has_passed` | Undo refused. The past session is not put back (kept) |
 | `test_week_changes.py::test_a_removal_applied_after_its_day_takes_nothing_off` | Refused as stale. Nothing taken off (kept), still open (kept) |
 | `test_week_changes.py::test_a_change_undone_after_its_day_leaves_that_day_alone` | Undo refused. The past day is left alone (kept) |
+| `test_week_changes.py::test_a_change_whose_new_day_passed_is_not_undone_into_a_double` | Undo a day later refused. The moved session is not put back on its old day (kept), and the calendar is unchanged |
 | `test_week_changes.py::test_a_move_whose_new_day_passed_leaves_the_old_day_on` | Whole change refused. Both old days stay |
 | `evals/sim.py` check, and `test_simulation.py::test_the_profile_and_late_yes_expectations_can_fail` | A late yes must be refused and must write nothing |
 
@@ -107,6 +108,6 @@ meet at the claim.
 
 - A write-guard refusal during a removal was reported as an "unclear" network failure. It is a definite no-op and now says why (`plan._created_nothing`, `plan._why`).
 - Applying an unknown proposal id lost the list of open proposals (`plan.missing_proposal_error`).
-- `garmin.unschedule` refuses up front when the client has no conditional cancellation. Before, it recorded an "unknown" external effect first.
+- `garmin.unschedule` refuses up front when the client has no conditional cancellation. Before, for an entry the app owns, `owner_target` passed, the `effect` was opened, and the missing method raised inside it, so an "unknown" external effect was recorded for a call that never reached Garmin.
 - Proposals refuse to name entries the app cannot remove (BC-1).
 - The writer-lock scope fix (commit `03c5996`, `tests/test_writer_lock_scope.py`).

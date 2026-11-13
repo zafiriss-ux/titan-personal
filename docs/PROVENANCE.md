@@ -74,6 +74,8 @@ Runner history (all decisions kept; later ones amend earlier ones):
 2. **Owner approval, 2026-11-13:** standard GitHub-hosted runner pinned to `ubuntu-24.04`, only while the repository is public. First run: 43361334959.
 3. **Owner amendment, 2026-11-13 (current):** the `ubuntu-latest` label. Because the label moves, the step "Runner environment" records the image, distribution, kernel, architecture, GCC, glibc and CPython of every run. The CPython source stays fixed at 3.15.2. This applies to development CI only, not to any production environment.
 
+   First run under the label: 43366201590 on `687c01c`. `ubuntu-latest` resolved to the **ubuntu-26.04** image (`ubuntu26 20261101.186.1`, Ubuntu 26.04.1 LTS, kernel 7.0.0-1019-azure, x86_64), so GCC 15.2.0 and glibc 2.43, against GCC 13.3.0 and glibc 2.39 on the 24.04 run. The CPython source checksum and signature are unchanged; the built executable differs per toolchain (`4b5d2e0b…09cd` on that run).
+
 | Property | How |
 |---|---|
 | Triggers | `pull_request` (opened, synchronize, reopened) and `push` to `main`. No `pull_request_target`, `workflow_run`, schedule or manual dispatch |
@@ -81,7 +83,7 @@ Runner history (all decisions kept; later ones amend earlier ones):
 | Actions | pinned by commit SHA |
 | Runtime | CPython 3.15.2 built in the job from the python.org tarball; SHA-256 above; Sigstore verified **online** for `hugo@python.org` / `https://github.com/login/oauth` |
 | Tooling | `sigstore` and `uv` from `ci/tools-requirements.txt` (`--require-hashes`); project dependencies from `uv.lock` (`uv sync --frozen`). The build packages from the Ubuntu archive are not version-pinned |
-| Isolation | `sudo` creates the network namespace only; `scripts/titan_offline.sh` drops to the runner uid before any test code, proves outbound connects fail and clears the environment. A separate self-test step checks this before the tests |
-| Visibility | The job is not started while the repository is private. A job queued earlier fails on an anonymous visibility check. A fork pull request fails before checkout |
+| Isolation | `sudo` creates the network namespace only; `scripts/titan_offline.sh` sets `no_new_privs` (so `sudo` and other setuid programs cannot raise it again), drops to the runner uid with the `nogroup` gid and no supplementary groups before any test code, refuses to run if a docker or containerd socket is still writable, proves outbound connects fail and clears the environment. A separate self-test step checks all of this before the tests |
+| Visibility | The job is not started while the repository is private. A job queued earlier fails on an anonymous visibility check. A fork pull request fails at the first step. That is a convenience, not a security boundary: a fork's run uses the fork's own copy of the workflow. What bounds it is GitHub's approval for outside contributors, the read-only token and the absence of secrets |
 
 **A skipped, cancelled, queued or missing run is never a pass.** GitHub reports a job skipped by its `if:` as successful for required checks, so R1 acceptance requires a *completed* run of `offline-tests` with every step executed and conclusion `success` on the exact candidate commit, plus the JUnit counts from that run.

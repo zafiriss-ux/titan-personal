@@ -14,8 +14,11 @@ name: ci
 # is PRIVATE (a skipped job is NOT a pass - see docs/PROVENANCE.md, CI). A job
 # that was already queued when the repository went private fails at its first
 # step, which asks GitHub anonymously whether the repository is public now.
-# A pull request from a fork is not skipped: it FAILS before any checkout, so it
-# can never show a green check and its code never runs here.
+# A pull request from a fork FAILS at the first step instead of being skipped.
+# That is a convenience, not a security boundary: a fork's pull_request run
+# uses the fork's own copy of this file and could delete the step. What bounds
+# a fork run is GitHub's approval for outside contributors, the read-only
+# token and the absence of secrets.
 on:
   pull_request:
   push:
@@ -40,9 +43,9 @@ jobs:
     steps:
       - name: Guard - the repository is public now, and this is not a fork
         env:
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          HEAD_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
         run: |
-          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+          if [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
             echo "::error::pull request from a fork ($HEAD_REPO): R1 CI runs only branches of this repository"; exit 1
           fi
           # Anonymous request: 200 only while the repository is public (404 when private).
@@ -129,12 +132,23 @@ jobs:
       # uid/gid (no groups, no capabilities, root not regainable), clears the
       # environment, and refuses to run unless an outbound connect fails.
       # No credential is passed into sudo; GITHUB_TOKEN is never in the job env.
+      # Tests run as the runner uid with the "nogroup" gid: the runner user's
+      # primary group may be docker, and the docker socket is root by another door.
       - name: Isolation self-test (infrastructure, before any test code)
         run: |
-          sudo TITAN_RUN_AS="$(id -u):$(id -g)" TITAN_STATE_DIR="$RUNNER_TEMP/probe-state" \
+          id
+          sudo TITAN_RUN_AS="$(id -u):$(getent group nogroup | cut -d: -f3)" \
+            TITAN_STATE_DIR="$RUNNER_TEMP/probe-state" \
             scripts/titan_offline.sh "$RUNNER_TEMP/venv/bin/python" -c '
-          import os, socket
+          import grp, os, socket, subprocess
           assert os.getuid() == os.geteuid() != 0 and os.getgroups() == [], "still privileged"
+          assert grp.getgrgid(os.getgid()).gr_name == "nogroup", os.getgid()
+          assert open("/proc/self/status").read().count("NoNewPrivs:\t1") == 1, "no_new_privs not set"
+          r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+          assert r.returncode != 0, "sudo still works inside the gate"
+          print("sudo refused:", r.stderr.decode().strip()[:120])
+          for sock in ("/var/run/docker.sock", "/run/docker.sock"):
+              assert not (os.path.exists(sock) and os.access(sock, os.W_OK)), sock
           for host in ("1.1.1.1", "github.com"):
               try:
                   socket.create_connection((host, 443), timeout=3)
@@ -144,12 +158,14 @@ jobs:
                   raise SystemExit(f"{host}: reachable - network NOT isolated")
           leaked = sorted(k for k in os.environ if "TOKEN" in k or k.startswith(("GITHUB_", "ACTIONS_", "RUNNER_")))
           assert not leaked, leaked
-          print("isolation OK: uid", os.getuid(), "interfaces", [n for _, n in socket.if_nameindex()])
+          print("isolation OK: uid", os.getuid(), "gid", os.getgid(), "no_new_privs 1",
+                "interfaces", [n for _, n in socket.if_nameindex()])
           '
 
       - name: Tests, offline (no network but loopback, cleared environment, unprivileged)
         run: |
-          sudo TITAN_RUN_AS="$(id -u):$(id -g)" TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
+          sudo TITAN_RUN_AS="$(id -u):$(getent group nogroup | cut -d: -f3)" \
+            TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
             scripts/titan_test.sh "$RUNNER_TEMP/venv/bin/python" \
             -q --junitxml="$RUNNER_TEMP/junit.xml"
 

@@ -9,8 +9,10 @@
 #
 # TITAN_RUN_AS=<uid>:<gid> (only when started as root, e.g. under sudo on a CI
 # runner): root is used for nothing but creating the network namespace and
-# bringing loopback up. The process then drops to that uid/gid, with no
-# supplementary groups and no capabilities, before any test code runs.
+# bringing loopback up. The process then sets no_new_privs (so no setuid
+# program - sudo, su, newgrp - can raise it again), drops to that uid/gid with
+# no supplementary groups and no capabilities, and refuses to run if the docker
+# socket is still usable, all before any test code runs.
 set -euo pipefail
 [[ $# -ge 1 ]] || { echo "usage: $0 <python> [args...]" >&2; exit 64; }
 py=$(readlink -f "$(command -v "$1")"); pybin=$(dirname "$(command -v "$1")"); shift
@@ -51,7 +53,12 @@ for family, addr in ((socket.AF_INET, ("1.1.1.1", 443)), (socket.AF_INET6, ("260
         sys.exit(f"titan_offline: outbound connection to {addr[0]} succeeded; refusing to run")
 state, pybin, repo, py, run_as = sys.argv[1:6]
 if run_as:
+    import ctypes
     uid, gid = (int(x) for x in run_as.split(":"))
+    libc = ctypes.CDLL(None, use_errno=True)
+    PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS = 38, 39
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 or libc.prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1:
+        sys.exit("titan_offline: could not set no_new_privs; refusing to run")
     os.setgroups([]); os.setgid(gid); os.setuid(uid)
     if os.getuid() != uid or os.geteuid() != uid or os.getgid() != gid:
         sys.exit("titan_offline: could not drop privileges; refusing to run")
@@ -61,6 +68,9 @@ if run_as:
         pass
     else:
         sys.exit("titan_offline: root could be regained; refusing to run")
+    for sock in ("/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock"):
+        if os.path.exists(sock) and os.access(sock, os.W_OK):
+            sys.exit(f"titan_offline: {sock} is usable after the drop; refusing to run")
 env = {
     "PATH": f"{pybin}:/usr/bin:/bin", "HOME": f"{state}/home", "TMPDIR": f"{state}/tmp",
     "TZ": "UTC", "RUNSPECTOR_TZ": "UTC", "RUNSPECTOR_HOME": f"{state}/athlete",
