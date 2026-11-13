@@ -83,6 +83,23 @@ The policy digest covers `write_guard.py` and `plan.py`, so these commits
 change it. An existing installation must accept the new policy before it
 writes again (fail closed, by design).
 
+## Audit remediation of 335888c (2026-11-13)
+
+Owner directive "Targeted Audit Remediation and Final Verification". Source
+and test changes only inside the undo path, the proposal card and the tests:
+
+- `b80daf2` P2-04: the card says before approval that this Garmin connection
+  cannot take a session off (`server.py`, `cards.js`, `web-tests/cards.test.mjs`).
+- `0a32d72` P1-01, P1-02, P1-03 (`plan.py`, `write_guard.py`, `store.py`).
+- `3392da4` writer-lock exception test cleanup (`tests/test_writer_context.py`).
+- `78f5b8b` matrix clarifications (LF-36, LF-12/LF-27, LF-52).
+- `98caddf` fixes for the internal adversarial review (rounds 2 and 3).
+- `0fb9503` the internal adversarial probes, kept as permanent tests.
+- The commit adding this note: inventory (+56 ids) and the findings register
+  in `tests/TITAN_BEHAVIOUR_CHANGES.md`.
+
+These commits change the policy digest again (`plan.py`, `write_guard.py`).
+
 ## Legacy TITAN feature matrix
 
 `docs/LEGACY_TITAN_FEATURE_RETENTION_MATRIX.md` is a documentation deliverable

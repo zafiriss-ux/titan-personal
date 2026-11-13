@@ -222,3 +222,63 @@ plumbing only; no assertion changed. Origin, hashes and changes:
   six processes race the session claim with no lock of their own; exactly one wins.
 - Two BC-2 undo tests now pin the exact refusal ("stale approval or content
   digest") and show the same-day undo approval is granted (`conftest.owner_refusal`).
+
+## Audit of 335888c (Owner directive, 2026-11-13): findings register
+
+Current findings only. The earlier review findings (M-1..M-4, L1..L10) are in
+the PR history and are not repeated here. Repro on 335888c: 5 failing tests in
+`/mnt/project-files/r1/evidence/repro-before-335888c.txt` (outside the repo).
+Every regression test below checks the returned status, the fake Garmin state,
+the proposal claims and the writer events. Each was mutation-checked: removing
+the fix makes it fail (mutation logs kept with the CTO evidence).
+
+| Id | Severity | Invariant | Root cause on 335888c | Fix commits | Regression tests | Disposition |
+|---|---|---|---|---|---|---|
+| P1-01 | HIGH | An undo is complete only when every effect is confirmed. An `unknown` effect is never called undone. | `plan.undo` judged completeness from removals only; an `unknown` upload or schedule was ignored, so the proposal became `undone` (terminal) while a session might be on Garmin. | `0a32d72`, `98caddf` | `test_undo_integrity::test_p1_01_*` (3), `test_review_c_*`, `test_review_d_*`, `test_review_j_*` | FIXED (pending hosted CI on the new head) |
+| P1-02 | HIGH | Undo never puts back a session that today's native decision or check-in forbids. | The put-back `schedule` effect was validated as the proposal's sealed sessions, not the workout actually being put back. | `0a32d72` | `test_undo_integrity::test_p1_02_*` (5) | FIXED (pending hosted CI) |
+| P1-03 | HIGH | Never two sessions on one day: a replaced session is put back only after its replacement is confirmed gone. | The duplicate guard ran only when `change=True`, so a plain removal-and-replace undo restored the old session beside a new one whose cancellation failed. | `0a32d72`, `98caddf` | `test_undo_integrity::test_p1_03_*` (5), `test_review_a_*`, `test_review_b_*` (3), `test_review_o_*`, `test_review_p_*`, `test_review_an_unknown_put_back_claim_is_not_released_by_a_re_removal` | FIXED (pending hosted CI) |
+| P2-04 | MEDIUM | The UI never promises before approval what the adapter cannot do. | `view["can_undo"]` was `can_cancel or not any(schedule_id)`, so a card shown before approval offered undo with the real adapter. | `b80daf2`, `98caddf` | `test_undo_integrity::test_p2_04_*` (2); `web-tests/cards.test.mjs` (P2-04 adapter case, incomplete-undo case) | FIXED (pending hosted CI; Node tests not in hosted CI, see M-3) |
+
+Found by the internal adversarial review and fixed in `98caddf` (all inside
+the same undo path, so tracked under the findings above):
+
+- (a, o, p) an apply could place a replacement beside a put-back whose outcome
+  is unclear, including after a crash before the proposal file was saved and
+  for a cross-day plain swap. Now held back; `apply` refuses with "nothing was
+  written … check Garmin Connect first".
+- (b) a put-back claim was released on an unclear failure or crash and could be
+  sent twice. Now `sending` before the request, `unknown` on an unclear failure.
+- (c, j) the web undo route and the card said nothing was left on the calendar
+  while a day was uncertain. The response now has `complete` and
+  `uncertain_days`; the card shows "Not complete: <days> may still hold a
+  session - check Garmin Connect."
+- (d) a failed watch push (`device_push_request`) counted as an uncertain
+  calendar day. It does not place anything on the calendar and is ignored.
+- (e) wording: a refused put-back now says a new undo needs a new approval.
+- Supersede rule: an `unknown` cancellation followed by a confirmed
+  cancellation of the same schedule id is resolved; nothing else supersedes
+  an `unknown` effect.
+
+The internal adversarial probes are kept as `tests/test_adversarial_review.py`
+(28). Their names describe the attack; their assertions require the safe
+behaviour.
+
+### Behaviour changes from this round
+
+- An undo can now be refused up front ("undo refused, nothing was changed")
+  when a session it would put back is not allowed today (P1-02).
+- An undo with an uncertain day stays open (not `undone`) and names the day.
+- The web undo response keeps `ok` = "something changed" and adds `complete`;
+  the card treats the proposal as closed only when `complete` is true.
+- While a put-back is unresolved, the proposal's replacement items are not
+  applied.
+
+### Known limitations (not fixed here)
+
+- A provably refused upload, schedule or put-back still leaves an `unknown`
+  writer event, so the proposal stays held or open until the operator
+  reconciles it. Fail-closed; it costs convenience, not safety.
+- The `undoProposal` click handler in `cards.js` is not exercised by a test;
+  its rendering and the `complete` rule are.
+- The writer policy digest changes again; an existing installation must
+  accept the new policy before writing.
