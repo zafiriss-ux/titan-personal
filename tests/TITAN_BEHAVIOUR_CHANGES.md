@@ -18,25 +18,47 @@ Rules followed:
 Items marked **review question** are behaviour the patch introduces that a
 reviewer and the Owner should accept or reject. They are not settled here.
 
-## BC-1: the app removes only what it placed itself
+## BC-1: the app removes only calendar entries it scheduled itself
 
-`write_guard.owner_target` refuses to cancel a calendar entry unless the app
-owns the workout **and** holds a confirmed schedule receipt for exactly that
-calendar id. Upstream could take off or replace any entry the athlete had,
-including Garmin Coach runs and copies the athlete made in Connect.
+Removing, replacing or moving a calendar entry needs all of these
+(`write_guard.owner_target`, checked again at apply time):
+- the workout is in the app's durable ownership record (`own_workouts`);
+- a confirmed `schedule` receipt in `writer_events` names exactly this
+  calendar id with exactly this workout id, i.e. the app itself put this
+  entry on the calendar;
+- a fresh read of the Garmin calendar shows exactly one entry with this id,
+  of type workout, still pointing at that workout;
+- the client offers an atomic conditional cancellation
+  (`conditional_unschedule_workout`).
+
+Ownership of the workout alone is not enough. A workout the app created, but
+that the athlete scheduled (again) through Garmin Connect, gets a calendar id
+the app holds no receipt for, so that entry is not the app's to remove. The
+same holds for Garmin Coach entries and anything else the athlete placed.
+Upstream could take off or replace any of these.
 
 New in this branch: a proposal that names such an entry is refused when it is
-filed (`plan._refuse_unless_removable`, `write_guard.removable`, read-only).
-Before this, the replacement session was uploaded at apply time and the old
-entry could not be removed, which left two sessions on one day.
+filed (`plan._refuse_unless_removable`, `write_guard.removable`, read-only, the
+first two conditions). Before this, the replacement session was uploaded at
+apply time and the old entry could not be removed, which left two sessions on
+one day.
+
+**Real adapter (verified on garminconnect 0.3.20, the locked version):** the
+library offers only `unschedule_workout(id)`, an unconditional
+`DELETE /workout-service/schedule/<id>`. It has no conditional or atomic
+cancellation, so with the real client every removal, replacement and move is
+refused (fail closed). Adding new sessions works. `conditional_unschedule_workout`
+exists only in the test doubles; the tests that use it prove the app's checks,
+not a Garmin guarantee.
 
 | Test | Change |
 |---|---|
 | `test_week_changes.py::test_what_cannot_be_changed_says_why` | Replacing a foreign entry is refused, with the reason |
-| `test_week_changes.py::test_a_second_copy_taken_off_leaves_the_first_ones_record` | Removing the athlete's own copy is refused; the original's record still stands |
+| `test_week_changes.py::test_a_second_copy_taken_off_leaves_the_first_ones_record` | Removing a second copy the athlete placed in Connect is refused; the original's record still stands |
 
-**Review question:** the athlete can no longer swap out a session they
-scheduled themselves through the app.
+**Review question:** the athlete cannot use the app to swap out or remove a
+session they scheduled through Garmin Connect, even of an app-made workout.
+With the real adapter, the app cannot remove any entry at all.
 
 ## BC-2: an approval is bound to the day
 
@@ -111,3 +133,17 @@ meet at the claim.
 - `garmin.unschedule` refuses up front when the client has no conditional cancellation. Before, for an entry the app owns, `owner_target` passed, the `effect` was opened, and the missing method raised inside it, so an "unknown" external effect was recorded for a call that never reached Garmin.
 - Proposals refuse to name entries the app cannot remove (BC-1).
 - The writer-lock scope fix (commit `03c5996`, `tests/test_writer_lock_scope.py`).
+
+## Tests added in the Owner review (2026-11-13)
+
+- `test_week_changes.py::test_an_own_entry_that_changed_on_garmin_is_not_removed` (4 cases):
+  an entry the app scheduled is not removed when Garmin now shows it pointing
+  at another workout, listed twice, gone, or not a workout. The double records
+  its conditional cancellation too, so the app must refuse on its own fresh
+  read. Checked by mutation: with the identity check removed, all 4 fail.
+- `test_week_changes.py::test_the_real_client_shape_cannot_remove_even_an_own_entry`:
+  without conditional cancellation (the real library), nothing is removed.
+- `test_writer_lock_scope.py::test_processes_racing_for_one_session_claim_get_exactly_one`:
+  six processes race the session claim with no lock of their own; exactly one wins.
+- Two BC-2 undo tests now pin the exact refusal ("stale approval or content
+  digest") and show the same-day undo approval is granted (`conftest.owner_refusal`).

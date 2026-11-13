@@ -12,7 +12,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from conftest import FakeGarmin, make_activity, make_day, owner_apply, owner_tool_apply, owner_tool_undo, owner_undo, seed_current_evidence, owner_click, place_through_the_app, init_writer
+from conftest import FakeGarmin, make_activity, make_day, owner_apply, owner_tool_apply, owner_tool_undo, owner_undo, seed_current_evidence, owner_click, place_through_the_app, init_writer, owner_refusal
 from runspector import garmin, paths, plan, planning, snapshot, tools
 from runspector.models import ScheduledWorkout
 
@@ -633,6 +633,7 @@ def test_a_change_undone_after_its_day_leaves_that_day_alone(store, today, monke
     fake = FakeGarmin(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
     owner_apply(store, fake, p["id"], today=today)
     placed = plan.read(p["id"], store)["items"][0]["schedule_id"]
+    assert owner_refusal(store, p["id"], "undo", today=today) is None, "same day: undo approvable"
     later = sat + timedelta(days=1)
     out = owner_undo(store, fake, p["id"], today=later)
     assert placed in fake.data["schedule"], "Friday has passed: left as it was"
@@ -640,6 +641,7 @@ def test_a_change_undone_after_its_day_leaves_that_day_alone(store, today, monke
     assert plan.changes_on_calendar(store) == [], "a change in the past is not offered for undo"
     # R1-01A BC-2: the undo approval is day-bound, so it is refused outright.
     assert out.get("status") == "blocked" and out.get("error"), out
+    assert owner_refusal(store, p["id"], "undo", today=later) == "stale approval or content digest", out
 
 
 def test_one_unreadable_proposal_does_not_take_the_page_down(store, today):
@@ -736,12 +738,14 @@ def test_a_change_whose_new_day_passed_is_not_undone_into_a_double(store, today)
                             today=today)
     owner_apply(store, fake, p["id"], today=today)
     before = dict(fake.data["schedule"])
+    assert owner_refusal(store, p["id"], "undo", today=today) is None, "same day: undo approvable"
     out = owner_undo(store, fake, p["id"], today=fri)
     assert not any(s["date"] == sat.isoformat() for s in fake.data["schedule"].values()), \
         fake.data["schedule"]
     # R1-01A BC-2: the undo approval is day-bound, so the undo a day later is
     # refused outright and the calendar is left exactly as the apply left it.
     assert out.get("status") == "blocked" and out.get("error"), out
+    assert owner_refusal(store, p["id"], "undo", today=fri) == "stale approval or content digest", out
     assert fake.data["schedule"] == before, fake.data["schedule"]
 
 
@@ -1130,3 +1134,66 @@ def test_the_coach_sees_the_calendar_before_the_watch_has_any_data(store, today)
     monday = _the_return_week(store, today, placed=False)   # reads only; no watch data at all
     out = tools.get_training_readiness(store)
     assert "No data yet" in out and "[schedule 11]" in out and f"Mon {monday.isoformat()}" in out, out
+
+
+# R1-01A BC-1: an entry the app itself scheduled, whose Garmin calendar no
+# longer shows exactly that entry, is not removed. The proposal was legitimate
+# when filed; what decides at apply time is a fresh read of the calendar.
+def _removal_of_tuesday(store, today):
+    monday = _the_return_week(store, today)
+    tue = (monday + timedelta(days=1)).isoformat()
+    p = plan.propose_change(store, [{"schedule_id": 12, "action": "remove"}], today=today)
+    return p, tue
+
+
+class _Recording(FakeGarmin):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.cancelled = []
+
+    def unschedule_workout(self, sid):
+        self.cancelled.append(sid)
+        super().unschedule_workout(sid)
+
+    def conditional_unschedule_workout(self, sid, wid):
+        # Recorded too: the app must refuse on its own fresh read, before it
+        # ever relies on the (test-double-only) conditional cancellation.
+        self.cancelled.append(("conditional", sid))
+        return super().conditional_unschedule_workout(sid, wid)
+
+
+@pytest.mark.parametrize("remote", ["points_at_another_workout", "listed_twice", "gone",
+                                    "not_a_workout"])
+def test_an_own_entry_that_changed_on_garmin_is_not_removed(store, today, remote):
+    p, tue = _removal_of_tuesday(store, today)
+    entry = {"workoutId": 4012, "date": tue}
+    extra = []
+    if remote == "points_at_another_workout":
+        entry = {"workoutId": 9012, "date": tue}
+    elif remote == "listed_twice":
+        extra = [{"id": 12, "itemType": "workout", "date": tue, "workoutId": 4012}]
+    fake = _Recording(schedule={} if remote == "gone" else {12: entry})
+    if remote == "not_a_workout":
+        fake = _Recording(schedule={})
+        extra = [{"id": 12, "itemType": "note", "date": tue, "workoutId": 4012}]
+    fake.data["calendar_extra"] = extra
+    out = owner_apply(store, fake, p["id"], today=today)
+    assert fake.cancelled == [], f"{remote}: Garmin was asked to cancel"
+    assert plan.read(p["id"], store)["replaces"][0].get("removed") is not True, out
+    if remote not in ("gone", "not_a_workout"):
+        assert 12 in fake.data["schedule"], "the entry is still on the calendar"
+
+
+def test_the_real_client_shape_cannot_remove_even_an_own_entry(store, today):
+    """With the pinned garminconnect there is no conditional cancellation, so
+    even an entry the app placed, unchanged on Garmin, stays (fail closed)."""
+    p, tue = _removal_of_tuesday(store, today)
+
+    class NoConditional(_Recording):
+        conditional_unschedule_workout = None      # absent on the real client; getattr finds None
+
+    fake = NoConditional(schedule={12: {"workoutId": 4012, "date": tue}})
+    out = owner_apply(store, fake, p["id"], today=today)
+    assert fake.cancelled == [] and 12 in fake.data["schedule"], out
+    assert plan.read(p["id"], store)["replaces"][0].get("removed") is not True
+    assert "conditional cancellation" in str(out), out

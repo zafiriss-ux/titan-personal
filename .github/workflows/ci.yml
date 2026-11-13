@@ -180,6 +180,13 @@ jobs:
           sys.exit(1 if counts["failures"] or counts["errors"] or not counts["tests"] else 0)
           ' "$RUNNER_TEMP/junit.xml"
 
+      # Fails on any test missing from the reviewed inventory, any skip not in
+      # the reviewed skip list (or an expected skip that ran), and any not-run
+      # entry that ran. New tests pass and are printed (ci/check_test_inventory.py).
+      - name: Test inventory (no unexpected skips, deselections or missing tests)
+        if: always()
+        run: '"$TITAN_PYTHON" -I ci/check_test_inventory.py "$RUNNER_TEMP/junit.xml"'
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

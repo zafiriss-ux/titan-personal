@@ -178,3 +178,36 @@ def test_a_writer_killed_while_holding_the_lock_does_not_block_the_next(home, tm
         if proc.poll() is None:
             proc.kill()
             proc.wait(5)
+
+
+def test_processes_racing_for_one_session_claim_get_exactly_one(home, tmp_path):
+    """The claim is what stops a session going up twice when two applies meet.
+    Inside one process the writer flock serialises whole applies, so the
+    thread race tests no longer reach the claim at the same moment. This races
+    the claim itself from separate processes, all released together, with no
+    lock of the test's own: exactly one may win."""
+    from runspector.store import Store
+
+    db = tmp_path / "claims.db"
+    Store(db)                                   # create and migrate once
+    go = tmp_path / "go"
+    code = (
+        "import sys, time, pathlib\n"
+        "from runspector.store import Store\n"
+        "s = Store(sys.argv[1]); go = pathlib.Path(sys.argv[2])\n"
+        "while not go.exists(): time.sleep(0.001)\n"
+        "print(s.claim_proposal_item('p-20260101-000000-race', 0))\n"
+    )
+    env = {k: v for k, v in os.environ.items()}
+    env["PYTHONPATH"] = os.pathsep.join([str(paths.__file__).rsplit("runspector", 1)[0].rstrip("/"),
+                                         env.get("PYTHONPATH", "")])
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(db), str(go)], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for _ in range(6)]
+    time.sleep(HELD)                            # let every process reach its start line
+    go.write_text("go")
+    outs = [p.communicate(timeout=60) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [e for _, e in outs]
+    wins = [o.strip() for o, _ in outs]
+    assert wins.count("True") == 1 and wins.count("False") == 5, wins
+    assert len(Store(db).proposal_items("p-20260101-000000-race")) == 1

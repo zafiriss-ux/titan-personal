@@ -1419,9 +1419,13 @@ def test_two_applies_race_for_the_calendar_step_and_only_one_unschedules(store, 
 
     calls = []
     fake.unschedule_workout = lambda sid: calls.append(sid)
-    # Held at the FIRST thing every apply does, not at the claim: a barrier on
-    # the claim itself is never reached once the claim is gone, so the test
-    # would pass by failing to interleave - blind to exactly its own subject.
+    # Both applies are held together at their first read of the claims, which
+    # happens before the writer lock. R1-01A: the hardening patch then runs each
+    # whole apply under the database writer flock, so the two no longer meet AT
+    # the calendar claim; they are serialised, and this test proves that the
+    # second one still does not unschedule again. The claim itself is raced
+    # across processes in test_writer_lock_scope.py
+    # (test_processes_racing_for_one_session_claim_get_exactly_one).
     both_in = threading.Barrier(2, timeout=60)
     seen, lock, real_items = [], threading.Lock(), store.proposal_items
 

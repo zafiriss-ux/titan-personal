@@ -129,6 +129,27 @@ def owner_token(store: Store, proposal_id: str, action: str, *, today: date | No
         paths.today = real_today
 
 
+def owner_refusal(store: Store, proposal_id: str, action: str, *, today: date) -> str | None:
+    """Why the guard refuses the owner's approval for `action` on `today`, or
+    None if it grants one. For tests that must pin the exact refusal, not just
+    "blocked" (R1-01A review: a generic refusal could come from anything).
+    If the guard grants one, that approval is left unused."""
+    from runspector import plan, write_guard
+
+    a = (plan.read(proposal_id, store) or {}).get("authority") or {}
+    real_today = paths.today
+    paths.today = lambda: today
+    try:
+        write_guard.authorize(store, proposal_id, principal="owner", action=action,
+                              revision=a.get("revision"), epoch=a.get("epoch"),
+                              digest=a.get("digest"))
+    except write_guard.Denied as exc:
+        return str(exc)
+    finally:
+        paths.today = real_today
+    return None
+
+
 def seed_current_evidence(store: Store, day: date) -> None:
     """Today's athlete evidence, as a sync would have stored it before the owner
     asks for a change: the hardening patch's own fixture values
