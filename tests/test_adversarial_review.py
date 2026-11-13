@@ -8,10 +8,8 @@ evidence of a defect, a passing one is a probe the fix withstood. Garmin is
 from __future__ import annotations
 
 import json
-import subprocess
 import threading
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
@@ -20,8 +18,6 @@ from conftest import FakeGarmin, owner_apply, owner_click, owner_token, owner_un
 from runspector import garmin, logic, plan, snapshot, tools, write_guard
 from runspector.web import server
 
-NODE = "/opt/node22/bin/node"
-CARDS = Path(__file__).resolve().parents[1] / "src/runspector/web/static/cards.js"
 
 
 def _on_day(fake: FakeGarmin, day) -> list[int]:
@@ -476,19 +472,21 @@ def test_j_card_view_after_uncertain_undo_hides_the_uncertain_day(store, today):
 
 
 def test_j2_card_render_after_uncertain_undo(store, today):
-    """I1 (UI): rendered through cards.js - the card must not offer to put
-    sessions on the watch without saying the undo is incomplete."""
+    """I1 (UI): the card must not offer to put sessions on the watch without
+    saying the undo is incomplete.
+
+    The offline gate has no Node, and a skip there fails the inventory check,
+    so this probe checks the exact view the card renders from. The rendering
+    of that shape (pending 3, one uncertain day, five warnings) is asserted in
+    web-tests/cards.test.mjs, "an incomplete undo says which day may still
+    hold a session (review J)": "Not complete: <day> ..." before the warnings,
+    beside "Put the remaining 3 on watch"."""
     pid, days, undo = _uncertain_package(store, today, n=4)
     view = server._proposal_view(plan.read(pid, store))
-    script = (f"import {{ renderProposal }} from {json.dumps(CARDS.as_uri())};"
-              f"process.stdout.write(renderProposal({json.dumps(view)}));")
-    try:
-        html = subprocess.run([NODE, "--input-type=module", "-e", script], capture_output=True,
-                              text=True, timeout=30, check=True).stdout
-    except (OSError, subprocess.CalledProcessError) as exc:
-        pytest.skip(f"node not usable here: {exc}")
-    assert "Put the remaining 3 on watch" in html, html     # what the card offers
-    assert "not complete" in html.lower(), html
+    assert view["status"] != "undone", view
+    assert view["pending"] == 3, view                       # what the card offers
+    assert view["uncertain_days"] == [days[1].isoformat()], view
+    assert json.loads(json.dumps(view)) == view             # what the page receives
 
 
 def test_j3_week_strip_drops_a_change_whose_undo_is_incomplete(store, today):
