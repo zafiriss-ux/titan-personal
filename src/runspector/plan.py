@@ -218,6 +218,57 @@ def _depends_on(p: dict, idx: int, entries: list[dict]) -> bool:
     return any(r.get("for_item") == idx or (day and r.get("day") == day) for r in entries)
 
 
+def _removals_elsewhere(store: Store, proposal_id: str, days: set[str]) -> dict[str, list[dict]]:
+    """R3-02 (Owner decision, Option A): the calendar entries that OTHER live
+    proposals take off on `days` and that are not confirmed off - refused,
+    failed, unsettled, or not tried yet. `{day: [{proposal, schedule_id,
+    title, state}]}`. A session another proposal adds on such a day waits for
+    that removal, so splitting a replacement over two proposals is never proof
+    of independence. A day with no such removal is independent. Read-only.
+
+    Live = not undone, and an open proposal only while it has not expired
+    (`TTL_DAYS`). An entry put back by an undo (`restored`) is not a removal."""
+    if not days:
+        return {}
+    cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
+    out: dict[str, list[dict]] = {}
+    for f in sorted(paths.proposals_dir().glob("p-*.json")):
+        if f.stem == proposal_id:
+            continue
+        d = read(f.stem, store)
+        if not d or d.get("status") == "undone" or d.get("undone_at"):
+            continue
+        if d.get("status") == "open" and d.get("created", "") < cutoff:
+            continue
+        for r in d.get("replaces") or []:
+            day = str(r.get("day") or "")
+            if day not in days or r.get("removed") is not None or r.get("restored"):
+                continue
+            state = ("unsettled" if r.get("cancel_unresolved") or r.get("unclear")
+                     else "not confirmed off" if int(r.get("rev") or 0) > 0 else "not applied yet")
+            out.setdefault(day, []).append({"proposal": d["id"], "schedule_id": r.get("schedule_id"),
+                                            "title": r.get("title"), "state": state})
+    return out
+
+
+def dependency_lines(p: dict) -> list[str]:
+    """What the approval says about order (R3-02, Owner decision 4): each
+    session that takes the place of an entry goes on Garmin only once that
+    entry is CONFIRMED off; if it does not come off, the session is not put
+    on. Never a promise that it is added regardless."""
+    replaces = p.get("replaces") or []
+    out = []
+    for i, it in enumerate(p.get("items") or []):
+        deps = [r for r in replaces if _depends_on(p, i, [r])]
+        if not deps:
+            continue
+        name = (it.get("spec") or {}).get("name") or "Session"
+        out.append(f"{it['day']} \"{name}\" goes on Garmin only after "
+                   + ", ".join(f"\"{r.get('title') or '?'}\" ({r.get('day')})" for r in deps)
+                   + " is confirmed off - if it does not come off, this session is not put on")
+    return out
+
+
 def _path(proposal_id: str) -> Path:
     if not isinstance(proposal_id, str) or not PROPOSAL_ID_RE.fullmatch(proposal_id):
         raise ValueError(f"not a proposal id: {proposal_id!r}")
@@ -376,6 +427,9 @@ def _file_locked(items: list[dict], *, replaces: list[dict], assumptions: list[s
     }
     if notes is not None:
         proposal["change"], proposal["notes"] = True, list(notes)
+    deps = dependency_lines(proposal)
+    if deps:
+        proposal["preview"] += "\n" + "\n".join(f"  depends: {d}" for d in deps)
     if store is not None:
         from . import write_guard
         try:
@@ -555,6 +609,12 @@ def _finish(store: Store, proposal_id: str, local: dict, warnings: list[str]) ->
             for key in _ITEM_FACTS:
                 if it.get(key) is None and local["items"][idx].get(key) is not None:
                     it[key] = local["items"][idx][key]
+            # R3-02: what holds a session is the latest apply's decision.
+            if "held_by" in local["items"][idx]:
+                if local["items"][idx]["held_by"] and not _is_placed(it):
+                    it["held_by"] = local["items"][idx]["held_by"]
+                else:
+                    it.pop("held_by", None)
     for i, r in enumerate(fresh.get("replaces", [])):
         if i >= len(local.get("replaces", [])):
             continue
@@ -1278,7 +1338,13 @@ def change_lines(p: dict) -> list[str]:
         day = date.fromisoformat(it["day"])
         name = (it.get("spec") or {}).get("name") or "Session"
         r = by_item.get(i)
-        if r is None:
+        same_day = [x for x in replaces if x.get("for_item") is None and x.get("day") == it["day"]]
+        if r is None and same_day:
+            # R3-02: a removal and an addition on one day are a replacement.
+            out.append(f"{_when(day)}: {name} - added once "
+                       + ", ".join(f"\"{x.get('title') or '?'}\"" for x in same_day)
+                       + " is confirmed off (otherwise not added)")
+        elif r is None:
             out.append(f"{_when(day)}: {name} - added")
         elif r.get("edit") == "move":
             out.append(f"{_when(day)}: {name} - moved from {_when(date.fromisoformat(r['day']))}")
@@ -1673,20 +1739,39 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
     # tried (another apply holds it): the replacement waits, never both on
     # the calendar. Sessions that replace nothing go ahead.
     not_off = [r for r in p.get("replaces") or [] if r.get("removed") is None]
-    waiting = [i for i in pending if _depends_on(p, i, not_off)]
+    # Owner decision (Option A): a session another live proposal's removal on
+    # the same day has not confirmed off waits too - deterministic, by day.
+    elsewhere = _removals_elsewhere(store, proposal_id, {p["items"][i]["day"] for i in pending})
+    waiting = [i for i in pending
+               if _depends_on(p, i, not_off) or p["items"][i]["day"] in elsewhere]
     for i in waiting:
         it = p["items"][i]
         rel = [r for r in not_off if _depends_on(p, i, [r])]
-        unsettled = any(r.get("cancel_unresolved") for r in rel)
+        other = elsewhere.get(it["day"], [])
+        unsettled = any(r.get("cancel_unresolved") for r in rel) or \
+            any(o["state"] == "unsettled" for o in other)
+        # Visible in the proposal's execution state: which removal holds it.
+        it["held_by"] = ([{"proposal": proposal_id, "schedule_id": r.get("schedule_id"),
+                           "day": r.get("day"),
+                           "state": ("unsettled" if r.get("cancel_unresolved") or r.get("unclear")
+                                     else "not confirmed off")} for r in rel]
+                         + [{"proposal": o["proposal"], "schedule_id": o["schedule_id"],
+                             "day": it["day"], "state": o["state"]} for o in other])
+        what = [f"\"{r.get('title')}\" on {r.get('day')}" for r in rel] + \
+               [f"\"{o['title']}\" on {it['day']} (proposal {o['proposal']}, {o['state']})"
+                for o in other]
         warnings.append(
             f"{it['day']} \"{it['spec'].get('name') or 'session'}\" is not put on Garmin: "
-            + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}" for r in rel)
+            + ", ".join(what)
             + (" may still be on the calendar (Garmin's answer was not settled) - check Garmin "
                "Connect; operator reconciliation required" if unsettled else
-               " has not come off - apply again once it is off"))
+               " has not come off - it is put on only once that is confirmed off"))
         if unsettled and not failed_first:
             failed_first = ("not complete: a session that replaces an entry is not put on Garmin "
                             "while that entry may still be on the calendar - check Garmin Connect")
+    for i in pending:
+        if i not in waiting:
+            p["items"][i]["held_by"] = []      # cleared on save (`_finish`)
     pending = [i for i in pending if i not in waiting]
     for idx in pending:
         it = p["items"][idx]

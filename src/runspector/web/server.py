@@ -168,6 +168,15 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     # R1-01A review J: the days that may still hold a session of it, apart
     # from the (first five) warnings, so the card always says so.
     view["uncertain_days"] = [str(d)[:40] for d in (p.get("uncertain_days") or [])][:14]
+    # R3-02: sessions held back because the removal they depend on is not
+    # confirmed off, and which removal holds each one.
+    view["held"] = [{"day": str(it.get("day") or "")[:10],
+                     "by": [{"proposal": str(h.get("proposal") or "")[:40],
+                             "schedule_id": h.get("schedule_id"),
+                             "state": str(h.get("state") or "")[:40]}
+                            for h in (it.get("held_by") or [])[:8] if isinstance(h, dict)]}
+                    for it in (p.get("items") or [])[:14]
+                    if isinstance(it, dict) and it.get("held_by")]
     if p.get("change") is True:
         # The athlete's own change: the coach's word on it, kept apart from
         # the steps so the page can put it next to the button.
