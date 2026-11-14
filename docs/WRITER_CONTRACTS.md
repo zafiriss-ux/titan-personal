@@ -162,9 +162,10 @@ How the code applies it:
   Garmin's own calendar row, and `write_guard.owner_target` sends nothing
   without a confirmed schedule receipt, which names the day. `cleanup()`
   keeps a proposal file that still carries an unsettled cancellation or
-  put-back. Every file kept past the TTL stays in view:
+  put-back. An athlete's change kept past the TTL stays in view:
   `plan.changes_on_calendar` lists it with `kept_days`, the days it still
-  concerns (R3 re-review N-4).
+  concerns (R3 re-review N-4, review L-1). A kept coach-filed swap is not on
+  that surface; its uncertainty still holds through the writer ledger.
 - **Independence.** An addition on a day with no such removal is independent
   and goes ahead. Two sessions on one day are allowed.
 - **Visibility.** A held item carries `held_by` (proposal, schedule id, day,

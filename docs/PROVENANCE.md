@@ -139,7 +139,9 @@ These commits change the policy digest again.
   `tests/test_cancellation_contract.py`.
 - The commit adding this list: review round 4, L-1 (`plan.py`
   `changes_on_calendar`), L-2 (this list), L-3 (completeness test);
-  `tests/test_r3_final3_probes.py`; register; inventory.
+  `tests/test_r3_final3_probes.py`; register; inventory. Then one
+  documentation-only commit narrowing the kept-file sentence in
+  `docs/WRITER_CONTRACTS.md` (coach swaps are held through the ledger only).
 
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
