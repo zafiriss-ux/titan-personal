@@ -2420,7 +2420,7 @@ def test_undoing_a_swap_whose_removal_failed_does_not_put_the_entry_on_twice(sto
 
     fake, p = _swap(store, today, (777, 4242, "VO2max 5x3"), client=KeepsThatOne)
     owner_apply(store, fake, p["id"], today=today)
-    # R3-02: the replacement waits while the old entry did not come off - it
+    # R1-01A R3-02: the replacement waits while the old entry did not come off - it
     # is never put on the calendar beside it, so undo has nothing to take off.
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4242]
     out = owner_undo(store, fake, p["id"], today=today)

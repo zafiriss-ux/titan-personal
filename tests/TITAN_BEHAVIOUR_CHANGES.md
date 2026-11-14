@@ -350,3 +350,89 @@ capability with these semantics is verified.
   earlier. Not changed (out of this unit's scope); LOW.
 - Strict int enum ids: if real Garmin returned string ids, apply would report
   MISMATCH (fails closed). Not verifiable without provider access.
+
+## Audit of 97b22fe (third independent audit, 2026-11-13): R3-01, R3-02
+
+"R3-01/R3-02" name findings of the third audit round, not a milestone.
+Independent reproduction on `97b22fe`: 68 failing cases, 30 passing controls
+(`/mnt/project-files/r1/evidence/repro-r3-before-97b22fe.txt` and
+`test_audit_r3_repro.py`, outside the repo).
+
+| Id | Severity | Invariant | Root cause on 97b22fe | Fix | Regression tests | Disposition |
+|---|---|---|---|---|---|---|
+| R3-01 | HIGH | A cancellation is confirmed only on the adapter's exact success answer (`True`); exact `False` is a decisive refusal; anything else is ambiguous and never becomes a confirmed removal. | `garmin.unschedule` tested the conditional call's answer by truthiness, so `{"status":"unknown"}`, `1`, `"OK"` confirmed the event; undo then put the old session back beside the replacement and closed `undone`. | `1055bab`: `res is True` sets `acknowledged`, `effect` confirms an unschedule only with it; `False` raises `Denied`; anything else raises `write_guard.AmbiguousOutcome` (not a `Denied`), recorded by answer type only; `_created_nothing` never treats it as a no-op; `cancellation_unresolved` refuses a re-send of that schedule id. | `test_cancellation_contract`, `test_r3_review_probes` | FIXED (pending hosted CI) |
+| R3-02 | HIGH | A replacement is not scheduled while the removal it depends on is refused, failed or unresolved (Owner wording). | The apply pending loop placed every item after the removals were tried, whatever their outcome: refused, unclear or failed removals left both sessions on the day. Pre-existing; not caused by R3-01. CTO-reported, then confirmed by the internal contract reviewer. | `1055bab` (hold dependent items), `68dbc17` (Owner decision Option A: same-day add in a change is dependent; across proposals; disclosure; `held_by`), `7455426` (review F-1..F-4). | `test_same_day_dependency`, `test_r3_final_fixes`, `test_r3_final_review_probes`, `test_dependency_checker` | FIXED (pending hosted CI) |
+
+Internal contract-adversarial review, round 1 (on `1055bab`, reviewer not an
+author): REQUEST CHANGES. F1 MEDIUM (a confirmed cancellation was lost when
+the process stopped before the proposal file was saved), F2 MEDIUM (an
+unsettled removal-only change said "nothing was taken off"), F3 MEDIUM (undo
+told the athlete to remove the session it keeps), F4 (same-day add beside a
+refused removal: sent to the Owner, decided as Option A), F-A01b question.
+Fixed in `ebb58ee`; probes kept as `tests/test_r3_review_probes.py` (36; the
+F4 and F-A01b probes archived as evidence, not committed failing).
+
+Round 2 (on `68dbc17`, fresh reviewer): REQUEST CHANGES. F-1 MEDIUM (ledger
+replay cleared a live entry re-scheduled under a reused schedule id), F-2
+MEDIUM (a never-attempted removal in another proposal held an independent
+addition, undisclosed), F-3 MEDIUM (an unsettled removal stopped holding when
+its proposal file expired), F-4 MEDIUM (undo put an entry back beside a
+session another change placed after the removal), F-5 LOW (coverage), F-6 LOW
+(this register), F-7 LOW (held sessions not on the card). Fixed in `7455426`
+and here; probes kept as `tests/test_r3_final_review_probes.py`.
+
+### Rules now in force (R3-02 and the Owner's Option A decision)
+
+- Within one change, a removal and an addition on the same day are a
+  replacement even without a link; in a plain swap every item depends on
+  every removal. The addition goes on only after every such removal answered
+  exactly `True` (or a confirmed event replays from the ledger). No pairing.
+- Across proposals, an addition waits for a removal on its day in another
+  live proposal that was attempted and is refused, failed or unsettled. A
+  removal never attempted holds nothing (Owner §1 wording). Unsettled holds
+  come from the writer ledger, so they survive the proposal file's expiry;
+  `cleanup` keeps a file that still carries an unsettled outcome.
+- A hold known at filing is disclosed in the preview and change lines; one
+  that arises after approval is reported at apply (`held_by`, warning, card
+  line). Holding executes less than was approved. Approvals sealed before this
+  code cannot execute: the policy digest changed.
+- Undo refuses, before any write, to put an entry back on a day where another
+  change placed a session after that entry's confirmed removal.
+- The ledger replay of a confirmed cancellation never clears a later confirmed
+  scheduling of the same id.
+
+### Behaviour changes from this round
+
+- An unknown cancellation is never sent again; the day stays named until
+  reconciled.
+- A fresh calendar read without the entry no longer records the app's own
+  removal when the app's cancellation is unsettled.
+- Dependent additions are held instead of placed; the view gains `held`.
+- An unsettled removal-only change reports "not complete", never "nothing
+  was changed"; the web route answers `ok: false`.
+
+### Existing expectations changed (each previously asserted unsafe behaviour)
+
+- `test_week_changes::test_an_unclear_removal_can_be_tried_again_and_says_so`
+  (R1-01A R3-01): asserted a re-send after an unknown answer; now no re-send.
+- `test_week_changes::test_an_unclear_removal_that_did_come_off_is_recorded_as_off`
+  (R1-01A R3-01): asserted the app's removal from a fresh read alone and a
+  later put-back; now not recorded as removed, day named, nothing put back.
+- `test_tools::test_undoing_a_swap_whose_removal_failed_does_not_put_the_entry_on_twice`
+  (R1-01A R3-02): the replacement went up beside the entry whose removal
+  failed; now it waits, and undo has nothing to take off.
+- Within the new R3 files (`7455426`): the two `addition-first` split cases
+  now place the addition (F-2, never-attempted removal holds nothing); the
+  `held` view expectation gains `name`, `title`, `day` (F-7).
+
+### Open, not changed here (Owner questions)
+
+- F-A01: apply verifies, then schedules without a content condition (the
+  pinned client has none).
+- F-A01b: `_place` requests a device push even when the schedule failed or is
+  unknown; the push is not reported.
+- No operator tool resolves an unknown `unschedule` (or a proven-no-effect
+  upload/schedule) event; such events keep the day named, undo open, and
+  policy acceptance refused until reconciled (fail closed).
+- `_created_nothing` treats some exception classes and 4xx statuses as proof
+  that nothing was sent, with no real-library contract basis.

@@ -802,7 +802,7 @@ def test_an_unclear_removal_can_be_tried_again_and_says_so(store, today):
     assert "unclear" in out["error"] and "stays" not in out["error"], out["error"]
     ok = FakeGarmin(schedule={12: {"workoutId": 4012, "date": (monday + timedelta(days=1)).isoformat()}})
     out = owner_apply(store, ok, p["id"], today=today)
-    # R3-01: the first cancellation went out and its answer was lost - its
+    # R1-01A R3-01: the first cancellation went out and its answer was lost - its
     # outcome is open, so it is never sent again (no blind retry); the entry
     # stays until an operator has reconciled it against Garmin, and it says so.
     assert 12 in ok.data["schedule"] and out.get("error"), out
@@ -1020,7 +1020,7 @@ def test_an_unclear_removal_that_did_come_off_is_recorded_as_off(store, today):
     g.data["calendar_down"] = False
     out = owner_apply(store, g, p["id"], today=today)
     r = plan.read(p["id"], store)["replaces"][0]
-    # R3-01: a fresh read without the entry does not say WHO took it off. The
+    # R1-01A R3-01: a fresh read without the entry does not say WHO took it off. The
     # app's cancellation has no settled outcome, so it is not recorded as this
     # app's removal (that would let undo put back a session the athlete may
     # have deleted); the day stays named until an operator reconciles it.

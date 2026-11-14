@@ -111,6 +111,24 @@ These commits change the policy digest again (`plan.py`, `write_guard.py`).
 
 These commits change the policy digest again.
 
+## Third audit remediation, 97b22fe (2026-11-13/14)
+
+- `1055bab` R3-01, R3-02 (`garmin.py`, `plan.py`, `write_guard.py`;
+  `tests/test_cancellation_contract.py`).
+- `ebb58ee` internal review round 1, F1-F3 (`plan.py`, `web/server.py`).
+- `3ec89df` internal review probes (`tests/test_r3_review_probes.py`).
+- `68dbc17` Owner decision Option A, same-day dependency (`plan.py`,
+  `web/server.py`; `tests/test_same_day_dependency.py`).
+- `f2db1e0`, `f591a6e`, `3b11b05`, `c51874a` Owner-approved process items:
+  `docs/WRITER_CONTRACTS.md`, response matrix, contract completeness check,
+  replacement-dependency checker.
+- `7455426` internal review round 2, F-1..F-5 and F-7 (`plan.py`,
+  `web/server.py`, `web/static/cards.js`).
+- The commit adding this note: register, inventory (+233 ids), markers.
+
+These commits change the policy digest again; approvals sealed before them
+cannot execute.
+
 ## Legacy TITAN feature matrix
 
 `docs/LEGACY_TITAN_FEATURE_RETENTION_MATRIX.md` is a documentation deliverable
