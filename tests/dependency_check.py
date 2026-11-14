@@ -12,9 +12,13 @@ Applied with the Owner's Option A semantics, and written independently of
 - apply: a session of proposal P on day D requires every removal in P that it
   replaces (`for_item`, the same day, or - in a plain swap - every removal),
   and every removal on D of another live proposal (not undone, filed before
-  the session was scheduled, not put back);
+  the session was scheduled, not put back) whose cancellation was ATTEMPTED
+  before the session was scheduled (R3 final review F-2: a removal never
+  approved or never tried holds nothing);
 - undo: putting a replaced entry back requires every placed session of P that
-  took its place (same relation) to have come off first.
+  took its place (same relation) to have come off first - and (R3 final
+  review F-4) every session of ANOTHER proposal scheduled on the same day
+  after the entry's confirmed removal to have come off since.
 
 "Removed" means: the double's log shows a conditional cancellation of that
 workout answered EXACTLY True before the scheduling call, and the writer
@@ -119,6 +123,13 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
         return wid in confirmed and any(e[0] == "cancel" and e[2] == wid and e[3] == "true"
                                         for e in log[:n])
 
+    def attempted_before(wid, n: int) -> bool:
+        return wid is not None and any(x[0] == "cancel" and x[2] == int(wid) for x in log[:n])
+
+    def last_true_cancel(wid: int, n: int) -> int:
+        return max((m for m, x in enumerate(log[:n])
+                    if x[0] == "cancel" and x[2] == wid and x[3] == "true"), default=-1)
+
     out = []
     for n, e in enumerate(log):
         if e[0] == "schedule" and e[1] in items and e[1] not in authorized:
@@ -130,7 +141,8 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
                 if filed_at.get(q["id"], -1) > n:
                     continue                      # filed after this session went up
                 need += [(q["id"], r) for r in q.get("replaces") or []
-                         if r.get("day") == e[2] and r.get("restored") is not True]
+                         if r.get("day") == e[2] and r.get("restored") is not True
+                         and attempted_before(r.get("workout_id"), n)]
             for pid, r in need:
                 if not r.get("workout_id") or not off_before(int(r["workout_id"]), n):
                     out.append(f"log[{n}]: workout {e[1]} scheduled on {e[2]} for {p['id']} while "
@@ -144,6 +156,17 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
                 if placed and _related(p, i, r) and not off_before(int(wid), n):
                     out.append(f"log[{n}]: workout {e[1]} put back on {e[2]} while session "
                                f"{wid} of {p['id']} was not confirmed off")
+            # Across proposals: a session another proposal placed on this day
+            # after the entry came off, and not confirmed off since.
+            came_off = last_true_cancel(e[1], n)
+            for m, x in enumerate(log[:n]):
+                if x[0] != "schedule" or x[2] != e[2] or m <= came_off or x[1] not in items:
+                    continue
+                q, _ = items[x[1]]
+                if q["id"] == p["id"] or last_true_cancel(x[1], n) > m:
+                    continue
+                out.append(f"log[{n}]: workout {e[1]} put back on {e[2]} beside session "
+                           f"{x[1]} that {q['id']} placed there after it came off")
     return out
 
 

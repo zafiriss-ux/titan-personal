@@ -170,10 +170,32 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     view["uncertain_days"] = [str(d)[:40] for d in (p.get("uncertain_days") or [])][:14]
     # R3-02: sessions held back because the removal they depend on is not
     # confirmed off, and which removal holds each one.
+    # R3 final review F-7: with the session's name and each removal's title
+    # and day, so the card can say it in one plain line.
+    titles: dict[tuple[str, str], str] = {}
+
+    def title_of(h: dict) -> str:
+        pid, sid = str(h.get("proposal") or ""), str(h.get("schedule_id"))
+        if (pid, sid) not in titles:
+            src = p if pid == p.get("id") else None
+            if src is None:
+                try:
+                    src = plan.read(pid)
+                except ValueError:
+                    src = None
+            titles[(pid, sid)] = next(
+                (str(r.get("title")) for r in ((src or {}).get("replaces") or [])
+                 if isinstance(r, dict) and str(r.get("schedule_id")) == sid and r.get("title")),
+                f"calendar entry {sid}")
+        return titles[(pid, sid)][:80]
+
     view["held"] = [{"day": str(it.get("day") or "")[:10],
+                     "name": str((it.get("spec") or {}).get("name") or "Session")[:80],
                      "by": [{"proposal": str(h.get("proposal") or "")[:40],
                              "schedule_id": h.get("schedule_id"),
-                             "state": str(h.get("state") or "")[:40]}
+                             "state": str(h.get("state") or "")[:40],
+                             "title": title_of(h),
+                             "day": str(h.get("day") or it.get("day") or "")[:10]}
                             for h in (it.get("held_by") or [])[:8] if isinstance(h, dict)]}
                     for it in (p.get("items") or [])[:14]
                     if isinstance(it, dict) and it.get("held_by")]

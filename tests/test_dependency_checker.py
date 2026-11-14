@@ -137,9 +137,19 @@ def test_a_split_replacement_across_proposals(store, today, order):
     a = _change(store, today, fake, [{"schedule_id": s1, "action": "remove"}])
     b = _change(store, today, fake, [{"action": "add", "day": day.isoformat(), "kind": "easy",
                                       "minutes": 30}])
-    if order == "removal-first":
-        fake.data.update(mode="keep", answer=False)
+    if order == "addition-first":
+        # R3 final review F-2: A was never attempted, so B is independent and
+        # goes on beside W1; A applied afterwards takes W1 off.
+        out = owner_apply(store, fake, b, today=today)
+        wb = out["items"][0]["workout_id"]
+        _check(store, fake, p0, a, b)
+        assert sorted(_on_day(fake, day)) == sorted([w1, wb])
         owner_apply(store, fake, a, today=today)
+        assert _on_day(fake, day) == [wb]
+        _check(store, fake, p0, a, b)
+        return
+    fake.data.update(mode="keep", answer=False)
+    owner_apply(store, fake, a, today=today)
     owner_apply(store, fake, b, today=today)
     _check(store, fake, p0, a, b)
     assert _on_day(fake, day) == [w1]
@@ -274,6 +284,57 @@ def test_the_checker_flags_a_split_replacement_and_a_premature_put_back():
     assert violations(later, [removal, addition], set()) == []
     put_back = [("schedule", 902, _D), ("cancel", 502, 902, "other", True), ("restore", 901, _D)]
     assert violations(put_back, _swap_state(), set())
+
+
+def test_the_checker_ignores_a_removal_never_attempted():
+    """R3 final review F-2: a removal filed elsewhere but never tried is not a
+    prerequisite of a same-day addition."""
+    removal = {"id": "p-a", "change": True, "status": "open", "items": [],
+               "replaces": [{"day": _D, "workout_id": 901, "schedule_id": 501}]}
+    addition = {"id": "p-b", "change": True, "status": "applied",
+                "items": [{"day": _D, "workout_id": 904}], "replaces": []}
+    log = [("file", "p-a"), ("file", "p-b"), ("schedule", 904, _D)]
+    assert violations(log, [removal, addition], set()) == []
+
+
+def test_the_checker_flags_a_put_back_beside_a_later_session_of_another_proposal():
+    """R3 final review F-4: undo across proposals."""
+    removal = {"id": "p-a", "change": True, "status": "applied", "items": [],
+               "replaces": [{"day": _D, "workout_id": 901, "schedule_id": 501}]}
+    addition = {"id": "p-b", "change": True, "status": "applied",
+                "items": [{"day": _D, "workout_id": 904}], "replaces": []}
+    after = [("cancel", 501, 901, "true", True), ("schedule", 904, _D), ("restore", 901, _D)]
+    assert violations(after, [removal, addition], {901})
+    # Placed BEFORE the removal: not what took its place - no violation.
+    before = [("schedule", 904, _D), ("cancel", 501, 901, "true", True), ("restore", 901, _D)]
+    assert violations(before, [removal, addition], {901}) == []
+    # Confirmed off again before the put-back: no violation.
+    gone = after[:2] + [("cancel", 505, 904, "true", True), ("restore", 901, _D)]
+    assert violations(gone, [removal, addition], {901, 904}) == []
+    # Another day: no violation.
+    other = [("cancel", 501, 901, "true", True), ("schedule", 904, "2026-06-13"),
+             ("restore", 901, _D)]
+    assert violations(other, [removal, addition], {901}) == []
+
+
+def test_undo_across_proposals_never_puts_back_beside_a_later_addition(store, today):
+    fake = LoggingGarmin()
+    p0, day, w1, s1 = _placed(store, today, fake)
+    a = _change(store, today, fake, [{"schedule_id": s1, "action": "remove"}])
+    b = _change(store, today, fake, [{"action": "add", "day": day.isoformat(), "kind": "easy",
+                                      "minutes": 30}])
+    owner_apply(store, fake, a, today=today)
+    wb = owner_apply(store, fake, b, today=today)["items"][0]["workout_id"]
+    out = owner_undo(store, fake, a, today=today)
+    _check(store, fake, p0, a, b)
+    assert out["error"].startswith("undo refused, nothing was changed") and \
+        _on_day(fake, day) == [wb], out
+    # Once B is undone, A's undo puts W1 back - and the checker agrees.
+    owner_undo(store, fake, b, today=today)
+    assert _on_day(fake, day) == []
+    out = owner_undo(store, fake, a, today=today)
+    assert _on_day(fake, day) == [w1] and out["status"] == "undone", out
+    _check(store, fake, p0, a, b)
 
 
 def test_the_double_logs_what_reached_it(store, today):

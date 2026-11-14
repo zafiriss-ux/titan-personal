@@ -96,8 +96,11 @@ def test_refusal_keeps_the_old_session_and_holds_the_addition(store, today):
     assert not p["items"][0].get("workout_id") and 0 not in _claims(store, pid)
     assert p["items"][0]["held_by"] == [{"proposal": pid, "schedule_id": sid1,
                                          "day": day.isoformat(), "state": "not confirmed off"}]
-    assert _view(store, pid)["held"] == [{"day": day.isoformat(), "by": [
-        {"proposal": pid, "schedule_id": sid1, "state": "not confirmed off"}]}]
+    # R3 final review F-7: the view also carries the session's name and the
+    # removal's title and day, for the card's plain line.
+    assert _view(store, pid)["held"] == [{"day": day.isoformat(), "name": "Easy run 30 min", "by": [
+        {"proposal": pid, "schedule_id": sid1, "state": "not confirmed off",
+         "title": "Easy run 40 min", "day": day.isoformat()}]}]
     text = " ".join(out["warnings"])
     assert "is not put on Garmin" in text and "only once that is confirmed off" in text, text
     assert "could not remove" in text and "both are on the calendar" not in text
@@ -234,12 +237,20 @@ def test_a_split_replacement_still_waits_for_the_removal(store, today, order):
     b = plan.propose_change(store, [{"action": "add", "day": day.isoformat(), "kind": "easy",
                                      "minutes": 30}], today=today)
     fake.data["calls"] = {}
-    if order == "removal-refused-first":
-        fake.data.update(mode="keep", answer=False)
+    if order == "addition-first":
+        # R3 final review F-2: a removal never approved or never attempted
+        # holds nothing - B is an independent addition and goes on beside W1;
+        # A, applied afterwards, then takes W1 off.
+        out = owner_apply(store, fake, b["id"], today=today)
+        wb = out["items"][0]["workout_id"]
+        assert sorted(_on_day(fake, day)) == sorted([w1, wb]) and out["status"] == "applied", out
+        assert not plan.read(b["id"], store)["items"][0].get("held_by")
         owner_apply(store, fake, a["id"], today=today)
-        state = "not confirmed off"
-    else:
-        state = "not applied yet"
+        assert _on_day(fake, day) == [wb]
+        return
+    fake.data.update(mode="keep", answer=False)
+    owner_apply(store, fake, a["id"], today=today)
+    state = "not confirmed off"
     out = owner_apply(store, fake, b["id"], today=today)
     assert _on_day(fake, day) == [w1] and _calls(fake, "upload") == 0, out
     held = plan.read(b["id"], store)["items"][0]["held_by"]

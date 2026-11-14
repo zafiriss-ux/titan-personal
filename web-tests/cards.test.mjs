@@ -662,3 +662,24 @@ test("renderProposal: a change reads as what happens to each day, the watch's de
   assert.match(html, /&lt;b&gt;Run&lt;\/b&gt;/);
   assert.match(html, /<details[^>]*><summary>What goes to Garmin<\/summary><pre class="proposal-steps">/);
 });
+
+test("renderProposal: one plain line per held session (R3 final review F-7)", async () => {
+  const { renderProposal, heldLines } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const p = { id: "p-20260921-090000-ab12", status: "open", days: 1, pending: 1, change: true,
+              day: "2026-09-22", preview: "…", workouts: [], warnings: ["w1"],
+              held: [{ day: "2026-09-22", name: "Easy run 30 min",
+                       by: [{ proposal: "p-a", schedule_id: 501, state: "unsettled",
+                              title: "Tempo 45 min", day: "2026-09-22" }] }] };
+  const html = flat(renderProposal(p, {}));
+  assert.match(html, /2026-09-22 Easy run 30 min: waits until Tempo 45 min \(2026-09-22\) is confirmed off/);
+  assert.ok(html.indexOf("waits until") < html.indexOf("w1"), "said before the warnings");
+  assert.equal((html.match(/proposal-held/g) || []).length, 1, "one line per held session");
+  const two = flat(heldLines({ held: [p.held[0], { ...p.held[0], day: "2026-09-23", name: "Long" }] }));
+  assert.equal((two.match(/proposal-held/g) || []).length, 2);
+  const esc = flat(heldLines({ held: [{ ...p.held[0], name: "<b>x</b>" }] }));
+  assert.ok(esc.includes("&lt;b&gt;x") && !esc.includes("<b>x"), "escaped");
+  assert.equal(heldLines({ held: [] }), "");
+  assert.equal(heldLines({}), "", "a view without the field renders as before");
+  assert.doesNotMatch(flat(renderProposal({ ...p, held: undefined }, {})), /waits until/);
+});

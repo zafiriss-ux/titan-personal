@@ -141,20 +141,43 @@ How the code applies it:
   matches or it is on the same day. In a plain swap, every item depends
   (`plan._depends_on`). It is uploaded only once every such entry is
   `removed=True`. There is no pairing.
-- **Other live proposals.** An item on a day where another non-undone,
-  unexpired proposal has a removal not confirmed off waits too
-  (`plan._removals_elsewhere`). That includes a removal not applied yet, so
-  splitting a replacement is no proof of independence.
+- **Other proposals.** An item on a day where another proposal's removal
+  was *attempted* and is not confirmed off waits too
+  (`plan._removals_elsewhere`): refused, failed or unsettled. "Attempted"
+  means a step changed the entry (`rev > 0`), its outcome is unclear, or the
+  writer ledger holds an `unschedule` event for it. A removal never approved
+  or never tried holds nothing (R3 final review F-2). The refused and failed
+  part comes from live proposal files (not undone, open ones unexpired).
+- **Unsettled removals come from the ledger.** Every apply-side cancellation
+  that `write_guard.cancellation_unresolved` still reports holds its day,
+  whatever became of the proposal file or its TTL
+  (`plan._unsettled_removals`, F-3). The day is Garmin's own row in the
+  event's evidence; failing that, the confirmed schedule receipt; then the
+  app's workout record; failing all, every requested day. `cleanup()` keeps
+  a proposal file that still carries an unsettled cancellation or put-back.
 - **Independence.** An addition on a day with no such removal is independent
   and goes ahead. Two sessions on one day are allowed.
-- **Visibility.** A held item carries `held_by` (proposal, schedule id, state)
-  and the web view lists it.
+- **Visibility.** A held item carries `held_by` (proposal, schedule id, day,
+  state). The web view adds the session's name and each removal's title and
+  day, and the card shows one line per held session: "<day> <name>: waits
+  until <title> (<day>) is confirmed off".
 - **Disclosure.** The preview (`depends:` lines, `plan.dependency_lines`) and
   `plan.change_lines` say before approval that the addition depends on the
-  removal.
+  removal. When another proposal's attempted removal already exists on the
+  day at filing time, they say: "waits until <title> (<day>, other proposal)
+  is confirmed off - not added otherwise" (F-2). A hold that arises only after
+  approval is reported at apply time: a warning plus `held_by`.
 - **Undo.** The old session is put back only when every placed item came off
   confirmed (`removed == len(placed)`, no `unsure` items). The replacement is
-  held while a put-back is unresolved.
+  held while a put-back is unresolved. Across proposals (F-4), the whole undo
+  is refused before any write when another proposal placed a session on that
+  day *after* the entry's confirmed removal (ledger order) and that session
+  is still on the calendar. A session placed before the removal does not
+  block.
+- **Ledger replay.** A confirmed cancellation recorded only in the ledger is
+  replayed into the proposal only when it is later than every confirmed
+  scheduling of the same schedule id and workout (F-1). A schedule id that
+  Garmin handed out again is never cleared by an older cancellation.
 - **Retry.** After a proven no-effect, apply or undo may send again. After an
   unknown outcome, nothing is sent again. Reconciliation is the operator's
   (`write_guard.recovery_status`).

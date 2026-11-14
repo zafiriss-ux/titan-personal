@@ -497,6 +497,17 @@ async function approveNative(id, action) {
 }
 
 
+/** R3 final review F-7: one plain line per session held back until another
+ * entry is confirmed off - "<day> <name>: waits until <title> (<day>) is
+ * confirmed off". Empty when nothing is held. */
+export function heldLines(p) {
+  const held = Array.isArray(p && p.held) ? p.held : [];
+  return held.filter(h => h && Array.isArray(h.by) && h.by.length).map(h =>
+    `<div class="note proposal-warn proposal-held">${esc(h.day || "")} ${esc(h.name || "Session")}: waits until ${
+      esc(h.by.map(b => `${b.title || "a calendar entry"} (${b.day || h.day || "?"})`).join(", "))
+    } is confirmed off</div>`).join("");
+}
+
 export function renderProposal(p, opts = {}) {
   if (!p || !p.id) return "";
   proposalAuthority.set(p.id, p.authority);
@@ -529,6 +540,7 @@ export function renderProposal(p, opts = {}) {
   const warn = (unsure.length
     ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unsure.join(", "))}
         may still hold a session - check Garmin Connect.</div>` : "")
+    + heldLines(p)
     + (p.warnings || []).map(w => `<div class="note proposal-warn">! ${esc(w)}</div>`).join("");
   const ids = Array.isArray(p.workouts) ? p.workouts : [];
   const week = Number(p.days) > 1;
