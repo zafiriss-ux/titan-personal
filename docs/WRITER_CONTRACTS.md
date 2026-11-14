@@ -112,7 +112,9 @@ Preconditions, all in `write_guard.owner_target`:
 | B. Contract allows (fake only; declared boolean interface) | `is True`: cancelled. `is False`: declined, entry untouched. Anything else (truthy dicts and strings, `1`, `0`, `None`, `[]`, objects): ambiguous. No Python truthiness is used. |
 | C. TITAN records / does | True: the wrapper sets `acknowledged`; `effect` confirms only with it; `writer_reconciliation` is updated. False: `Denied`; event stays `unknown` (historical policy) with `failure.nothing_sent=True`; may be sent again. Ambiguous: `write_guard.AmbiguousOutcome` (not a `Denied`); event `unknown` with `answer_type` only; never re-sent (`owner_target`), never inferred off from a calendar read, never confirmed. Crash in the call: same as ambiguous, survives restart. A confirmed event whose file save was lost is replayed from the ledger only (`plan._replay_confirmed_cancellations`). |
 
-**Apply:** an entry is `removed=True` only on a confirmed cancellation.
+**Apply:** an entry is `removed=True` only on a confirmed cancellation. A
+dependent session treats it as off only when the removal is *positively
+established* (`plan._removal_established`, R4-01, below).
 **Undo:** an item whose cancellation is not confirmed keeps its `schedule_id`
 and claim; its day is named in `uncertain_days`; nothing is put back; the
 proposal is never `undone`.
@@ -139,11 +141,13 @@ How the code applies it:
 
 - **Same proposal.** An item depends on a replaces entry when its `for_item`
   matches or it is on the same day. In a plain swap, every item depends
-  (`plan._depends_on`). It is uploaded only once every such entry is
-  `removed=True`. There is no pairing.
+  (`plan._depends_on`). It is uploaded only once every such entry's removal
+  is positively established (`plan._removal_established`, R4-01). There is
+  no pairing.
 - **Other proposals.** An item on a day where another proposal's removal
-  was *attempted* and is not confirmed off waits too
-  (`plan._removals_elsewhere`): refused, failed or unsettled. "Attempted"
+  was *attempted* and is not established off waits too
+  (`plan._removals_elsewhere`, `plan._hold_state`): refused, failed,
+  skipped (`removed=False`) or unsettled. "Attempted"
   means a step changed the entry (`rev > 0`), its outcome is unclear, or the
   writer ledger holds an `unschedule` event for it. A removal never approved
   or never tried holds nothing (R3 final review F-2). The refused and failed
@@ -179,19 +183,23 @@ How the code applies it:
   is confirmed off - not added otherwise" (F-2). A hold that arises only after
   approval is reported at apply time: a warning plus `held_by`.
 - **Undo.** The old session is put back only when every placed item came off
-  confirmed (`removed == len(placed)`, no `unsure` items). The replacement is
+  confirmed (`removed == len(placed)`, no `unsure` items), and only an entry
+  whose removal is established (R4-01); a live entry the ledger no longer
+  establishes refuses the whole undo before any write. The replacement is
   held while a put-back is unresolved. Across proposals (F-4), the whole undo
   is refused before any write when another proposal placed a session on that
-  day *after* the entry's confirmed removal (ledger order) and that session
-  is still on the calendar. A session placed before the removal does not
+  day *after* the entry's confirmed removal (ledger order), or *may* have
+  placed one (R4-02, below). A session placed before the removal does not
   block. This preflight is deliberately conservative: it also refuses beside
   a later session that was genuinely independent, because splitting a
   change over two proposals proves nothing about independence. The athlete
   undoes the later change first.
 - **Ledger replay.** A confirmed cancellation recorded only in the ledger is
   replayed into the proposal only when it is later than every confirmed
-  scheduling of the same schedule id and workout (F-1). A schedule id that
-  Garmin handed out again is never cleared by an older cancellation.
+  scheduling of the same schedule id and workout (F-1) and every scheduling
+  of that workout, confirmed or unknown (R4-03). A schedule id that Garmin
+  handed out again is never cleared by an older cancellation. The decision
+  and its writes are one critical section under the writer lock (below).
 - **Retry.** After a proven no-effect, apply or undo may send again. After an
   unknown outcome, nothing is sent again. Reconciliation is the operator's.
   `write_guard.recovery_status` is a read-only diagnosis: it reports the
@@ -202,6 +210,101 @@ How the code applies it:
   (`write_guard.policy_digest`). The writer stays disabled until
   `write_guard.accept_policy`, which bumps the revision and voids grants.
   Earlier proposals are then stale.
+
+## Positive evidence, unknown placements and locked replay (R4)
+
+### R4-01: one positive-evidence rule for "the required removal happened"
+
+`plan._removal_established(store, proposal, entry)` is True only when all hold:
+
+1. the file says `removed is True`;
+2. the entry is not put back, and no put-back is pending or unknown;
+3. the writer ledger holds a **confirmed** apply-side `unschedule` of this
+   proposal for exactly this (schedule id, workout id);
+4. no `schedule` event of that workout, confirmed or unknown, from any
+   proposal, comes later in the ledger.
+
+Nothing else satisfies a prerequisite: `removed=False`, `removed=None`, a
+missing or changed identity, a skipped, refused, unknown or interrupted
+removal, no ledger event, or a file the ledger contradicts.
+
+`plan._hold_state` is the one caller-facing rule built on it. It is used by
+the apply hold (same proposal), `plan._removals_elsewhere` and
+`plan._attempted_entries` (other proposals, Option A) and the undo put-back.
+It answers None (established, or never attempted by another proposal),
+"unsettled", "not confirmed off", or `plan.NOT_REMOVED`.
+
+`NOT_REMOVED` means the removal was attempted and ended `removed=False`: the
+calendar no longer held the approved target, the target was gone, or it went
+without this app's cancellation. The dependent session is never placed. The
+change can no longer be made as approved, so the athlete is told to file a
+new change (a new preview and approval). Two independently approved sessions
+on one day are still allowed: an addition with no attempted removal on its
+day holds nothing.
+
+Classification of the other `removed` readers: display and route pre-checks
+(`server.py`, `plan.changes_on_calendar`, `plan.describe_result`,
+`plan.taken_off_workouts`) and bookkeeping (`_reconcile`, `_finish`, the
+retry `todo`, the undo counters) read the field without granting anything;
+the gates above decide.
+
+### R4-02: an unknown placement holds an undo like a confirmed one
+
+`plan._placed_after_removal` refuses an undo's put-back on day D when another
+proposal, after this entry's confirmed removal (ledger order):
+
+- **confirmed** a `schedule` on D. It stops counting only when a later
+  confirmed `unschedule` matches exactly its receipt (schedule id, workout
+  id). A shared day, kind or a higher sequence alone is not enough;
+- has a `schedule` event on D whose outcome is **unknown** (in flight,
+  interrupted, lost answer, no valid receipt). It has no schedule id, so no
+  cancellation can be shown to cover it. Only reconciliation settles it;
+- holds a scheduling claim `sending` or `unknown` with no `schedule` event
+  (`plan._schedule_claims_in_flight`). The day comes from its proposal file.
+  Without a readable file the claim counts on every day.
+
+A placement on another day, or before the removal, does not count. The undo
+changes nothing, the proposal stays `applied` (never `undone`), and the
+athlete is told which change placed or may have placed a session. The F-4
+conservative rule stands: independence of a later addition does not
+authorize an undo beside it. `tests/dependency_check.py` (`ledger_violations`)
+flags a put-back beside such a placement.
+
+Known coarseness: an unknown `schedule` event whose claim
+`_created_nothing` later released still blocks the undo; reconciliation
+settles it.
+
+### R4-03: ledger replay under the writer lock
+
+`plan._replay_confirmed_cancellations` runs from `plan.read` (`_reconcile`),
+so every reader goes through it: `open_proposals`, `changes_on_calendar`,
+`_removals_elsewhere`, the web server, the CLI and the tools.
+
+- **Check, then decide under the lock.** `plan._replay_plan` is a pure
+  decision. It runs once outside the lock to find candidates, and again
+  inside `write_guard.lock_for(store.path, blocking=False)`. Only the second
+  decision is acted on. That is the linearization point: the ledger read,
+  the ordering check, the record update, the claim release and the file save
+  all happen under one holder.
+- **Never waits for the replay.** When another thread or process holds the
+  lock, `blocking=False` yields False at once and nothing is replayed. The
+  next read, or the apply or undo itself (which holds the lock re-entrantly),
+  replays. Every `Store._conn` also takes the writer lock (blocking), so a
+  reader's ordinary database reads do wait behind a running apply. That is a
+  block, not a deadlock: the writer waits for nothing the reader holds.
+- **Compare-and-delete claim release.** `Store.release_schedule_claim(...,
+  only_done_for=workout)` deletes the claim only while it is `done` for that
+  workout, in one SQL statement. The undo loop and the replay both use it.
+- **Lock order.** The writer flock is the outermost lock. SQLite connections
+  are opened and closed inside it; no caller holds a SQLite transaction or
+  another lock while waiting for it. The lock is re-entrant per (process,
+  thread, asyncio task). A second task on the same thread gets False
+  (non-blocking) or `Denied` (blocking) rather than a self-deadlock. A killed
+  holder's flock is released by the kernel.
+- **Not claimed.** There is no single transaction across SQLite, the proposal
+  files and Garmin. A crash between steps leaves the ledger ahead of the
+  record or file; the next locked replay finishes it idempotently, and an
+  unknown outcome stays unknown (fail closed).
 
 ## Known limitation: `_created_nothing` hints
 

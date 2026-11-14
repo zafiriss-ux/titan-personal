@@ -122,16 +122,28 @@ def _lock_path(path):
     return Path(str(Path(path).resolve()) + '.writer.lock')
 
 @contextmanager
-def lock_for(path):
+def lock_for(path, *, blocking=True):
+    """The writer lock: an exclusive flock on `<db>.writer.lock`, re-entrant
+    for its holder (thread and asyncio task). Yields True once held.
+
+    R4-03: `blocking=False` never waits - it yields False when another holder
+    (thread or process) has the lock, and the caller must then change
+    nothing. The ledger replay of a read uses it, so the replay never
+    waits (the read's ordinary `Store._conn` accesses still take the lock,
+    blocking). The writer lock is the OUTERMOST lock: no caller may hold a SQLite
+    transaction or another lock while it waits here."""
     db=Path(path).resolve()
     path_key=str(db);key=(os.getpid(),path_key);me=_who()
     with _owners_guard:owner=_owners.get(key)
     if owner==me:
-        yield
+        yield True
         return
     if owner is not None and owner[0]==me[0]:
         # Another asyncio task of THIS thread holds it: blocking on flock here
         # would block the holder too. Refuse instead of deadlocking or sharing.
+        if not blocking:
+            yield False
+            return
         raise Denied('writer lock is held by another task on this thread')
     directory=db.parent
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -145,7 +157,14 @@ def lock_for(path):
         st=os.fstat(fd.fileno())
         if st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode & 0o077:
             raise Denied('unsafe writer lock alias or permissions')
-        fcntl.flock(fd,fcntl.LOCK_EX)
+        if blocking:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+        else:
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
         with _owners_guard:_owners[key]=me
         try:
             if not os.environ.get('RUNSPECTOR_RECOVERY_ANCHOR_DIR') and db.is_file():
@@ -158,7 +177,7 @@ def lock_for(path):
                     if table and connection.execute('SELECT 1 FROM writer_state LIMIT 1').fetchone():
                         raise Denied('initialized writer requires its recovery anchor configuration')
                 finally:connection.close()
-            yield
+            yield True
         finally:
             with _owners_guard:_owners.pop(key,None)
             fcntl.flock(fd,fcntl.LOCK_UN)

@@ -554,12 +554,15 @@ def test_an_entry_gone_without_any_cancellation_sent_is_not_this_apps_removal(st
     out = owner_apply(store, fake, pid, today=today)
     r = plan.read(pid, store)["replaces"][0]
     assert r["removed"] is False and not r.get("unclear"), (r, out.get("warnings"))
-    assert _calls(fake, "cancel") == 0 and _calls(fake, "upload") == up + 1
-    new = out["items"][0]["workout_id"]
-    assert _on_day(fake, day) == [new]
+    # R4-01 (Owner directive, positive evidence): gone WITHOUT this app's
+    # confirmed cancellation is not the approved replacement - the session is
+    # refused, a new change is needed (was: uploaded and placed on the day).
+    assert _calls(fake, "cancel") == 0 and _calls(fake, "upload") == up
+    assert _on_day(fake, day) == [] and out["error"].startswith("not complete"), out
+    assert plan.read(pid, store)["items"][0]["held_by"][0]["state"] == plan.NOT_REMOVED
     undo = owner_undo(store, fake, pid, today=today)
     assert _calls(fake, "restore") == 0 and _on_day(fake, day) == [], undo
-    assert undo["restored"] == [] and undo["status"] == "undone", undo
+    assert "nothing of this proposal is on the calendar" in undo["error"], undo
 
 
 # ── R3 review F1: a CONFIRMED cancellation survives a crash before the save ─

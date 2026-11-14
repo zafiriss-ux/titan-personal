@@ -19,7 +19,9 @@ Applied with the Owner's Option A semantics, and written independently of
 - undo: putting a replaced entry back requires every placed session of P that
   took its place (same relation) to have come off first - and (R3 final
   review F-4) every session of ANOTHER proposal scheduled on the same day
-  after the entry's confirmed removal to have come off since.
+  after the entry's confirmed removal to have come off since; and (R4-02,
+  `ledger_violations`) no other proposal's scheduling on that day after the
+  removal may have an UNKNOWN outcome or still be in flight.
 
 "Removed" means: the double's log shows a conditional cancellation of that
 workout answered EXACTLY True before the scheduling call, and the writer
@@ -174,6 +176,71 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
     return out
 
 
+def ledger_events(store) -> list[dict]:
+    """Every writer event, in ledger order, evidence parsed."""
+    with store._conn() as c:
+        rows = list(c.execute("SELECT seq, proposal, action, operation, outcome, evidence "
+                              "FROM writer_events ORDER BY seq"))
+    out = []
+    for r in rows:
+        try:
+            ev = json.loads(r["evidence"] or "{}")
+        except ValueError:
+            ev = {}
+        out.append({"seq": r["seq"], "proposal": r["proposal"], "action": r["action"],
+                    "operation": r["operation"], "outcome": r["outcome"],
+                    "evidence": ev if isinstance(ev, dict) else {}})
+    return out
+
+
+def in_flight_placements(store, proposals: list[dict], events: list[dict]) -> list[tuple[str, str]]:
+    """`(proposal, day)` of every session whose scheduling claim is `sending` or
+    `unknown` while the ledger has no `schedule` event for its workout."""
+    evented = {(e["proposal"], e["evidence"].get("workout_id")) for e in events
+               if e["operation"] == "schedule"}
+    with store._conn() as c:
+        claims = {(r["proposal_id"], -1000 - int(r["item_index"])) for r in c.execute(
+            "SELECT proposal_id, item_index FROM proposal_items WHERE item_index <= -1000 "
+            "AND state IN ('sending','unknown')")}
+    out = []
+    for p in proposals:
+        for i, it in enumerate(p.get("items") or []):
+            if (p["id"], i) in claims and (p["id"], it.get("workout_id")) not in evented:
+                out.append((p["id"], str(it.get("day"))))
+    return out
+
+
+def ledger_violations(events: list[dict], in_flight: list[tuple[str, str]] = ()) -> list[str]:
+    """R4-02, from the writer ledger alone: a put-back (a confirmed `undo`
+    `schedule`) of workout X on day D by proposal P is a violation when
+    ANOTHER proposal has a `schedule` event on D whose outcome is UNKNOWN and
+    that lies after X's last confirmed removal by P and before the put-back -
+    it may have placed a session there - or a scheduling of another
+    proposal's session on D is still in flight (`in_flight`: a claim with no
+    event; claims carry no ledger order, so it counts whenever it exists)."""
+    out = []
+    for n, e in enumerate(events):
+        if not (e["operation"] == "schedule" and e["action"] == "undo"
+                and e["outcome"] == "confirmed"):
+            continue
+        wid, day = e["evidence"].get("workout_id"), str(e["evidence"].get("day"))[:10]
+        removed = [x["seq"] for x in events[:n] if x["operation"] == "unschedule"
+                   and x["action"] == "apply" and x["outcome"] == "confirmed"
+                   and x["proposal"] == e["proposal"] and x["evidence"].get("workout_id") == wid]
+        since = max(removed, default=-1)
+        for x in events[:n]:
+            if x["operation"] == "schedule" and x["outcome"] == "unknown" \
+                    and x["proposal"] != e["proposal"] and x["seq"] > since \
+                    and str(x["evidence"].get("day"))[:10] == day:
+                out.append(f"seq {e['seq']}: workout {wid} put back on {day} beside a placement "
+                           f"of {x['proposal']} with an unknown outcome (seq {x['seq']})")
+        for pid, d in in_flight:
+            if pid != e["proposal"] and d == day:
+                out.append(f"seq {e['seq']}: workout {wid} put back on {day} while a scheduling "
+                           f"of {pid} on that day is in flight")
+    return out
+
+
 def assert_replacement_dependency(store, fake: LoggingGarmin, proposal_ids, *,
                                   authorized: frozenset = frozenset()) -> None:
     from runspector import paths, plan
@@ -181,4 +248,6 @@ def assert_replacement_dependency(store, fake: LoggingGarmin, proposal_ids, *,
     proposals = [d for d in (plan.read(pid, store) for pid in proposal_ids) if d]
     found = violations(fake.log, proposals, confirmed_cancellations(store), authorized=authorized,
                        today=paths.today().isoformat())
+    events = ledger_events(store)
+    found += ledger_violations(events, in_flight_placements(store, proposals, events))
     assert not found, "replacement dependency violated:\n" + "\n".join(found)

@@ -1078,14 +1078,25 @@ class Store:
                 "WHERE proposal_id = ? AND item_index >= 0", (str(proposal_id),)).fetchall()
         return {r["item_index"]: r["workout_id"] for r in rows}
 
-    def release_schedule_claim(self, proposal_id: str, index: int) -> None:
+    def release_schedule_claim(self, proposal_id: str, index: int, *,
+                               only_done_for: int | None = None) -> bool:
         """Drop the claim on the SCHEDULING of one session (`plan` keeps those
         under a negative index). Taken back when a session is unscheduled, so
         the proposal can be applied again without the table refusing the day it
-        just freed."""
+        just freed.
+
+        R4-03: `only_done_for` makes it a compare-and-delete, one statement:
+        the claim goes only while it is still 'done' for that workout - never
+        a claim in another state or for another workout. True when a row went."""
         with self._conn() as conn:
-            conn.execute("DELETE FROM proposal_items WHERE proposal_id = ? AND item_index = ?",
-                         (str(proposal_id), int(-1000 - index)))
+            if only_done_for is None:
+                cur = conn.execute("DELETE FROM proposal_items WHERE proposal_id = ? "
+                                   "AND item_index = ?", (str(proposal_id), int(-1000 - index)))
+            else:
+                cur = conn.execute("DELETE FROM proposal_items WHERE proposal_id = ? "
+                                   "AND item_index = ? AND state = 'done' AND workout_id = ?",
+                                   (str(proposal_id), int(-1000 - index), int(only_done_for)))
+            return cur.rowcount > 0
 
     def reap_stale_claims(self, minutes: int = CLAIM_STALE_MINUTES) -> int:
         """Drop claims whose apply never came back, so the session can be tried
