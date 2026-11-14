@@ -91,7 +91,7 @@ A read-back followed by a plain schedule is not accepted as equivalent.
 |---|---|
 | A. Provider returns | `conditional_schedule_workout(workout_id, day, expected_digest)` answer. |
 | B. Contract allows (fake only) | Exactly `False`: declined, nothing scheduled. A valid `workoutScheduleId`: success. Anything else, including falsy `None`/`{}`/`[]`: unknown. |
-| C. TITAN records / does | Declined: `Denied`, "nothing was written", restore claim released; a new undo needs a new approval. Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
+| C. TITAN records / does | Declined: `Denied`, "nothing was written", restore claim released. The decline came back from inside the write, so its `schedule` event stays `unknown`; the removal is then no longer established (R4-01 check 4) and every later undo refuses to put it back. The warning says so: "A new undo will not put it back ... put it back in Garmin Connect yourself" (RV4-05). Only a refusal before the event was recorded (a `Denied` at the guard) keeps "a new undo needs a new approval". Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
 
 ## Effect `unschedule`
 
@@ -260,8 +260,26 @@ proposal, after this entry's confirmed removal (ledger order):
   interrupted, lost answer, no valid receipt). It has no schedule id, so no
   cancellation can be shown to cover it. Only reconciliation settles it;
 - holds a scheduling claim `sending` or `unknown` with no `schedule` event
-  (`plan._schedule_claims_in_flight`). The day comes from its proposal file.
-  Without a readable file the claim counts on every day.
+  (`plan._schedule_claims_in_flight`). The claim counts on its day, from
+  durable evidence only (RV4-01):
+  - the proposal file, while it is readable and names the session.
+    `cleanup` keeps a file past its TTL while it carries such an eventless
+    claim (`plan._eventless_schedule_claim`, part of `_unsettled_file`), since
+    only that file records the claim's day. The kept change stays in view
+    (`changes_on_calendar`, `kept_days`);
+  - with the file gone, the days of that proposal's `schedule` writer
+    events. A claim swept with its file never holds an undo on another day;
+  - with no file and no `schedule` event, there is no day evidence. The
+    claim then counts on every day (fail closed). This state is not
+    reachable through the app's API, because `cleanup` keeps such a file.
+    Only a file deleted or corrupted outside the app leaves it
+    (`tests/test_r4_review_probes.py::test_no_day_evidence_at_all_fails_closed_on_every_day`).
+
+  An eventless claim counts even when it is older than the removal (RV4-06,
+  kept fail closed). `sending` is set before `effect()` records its event.
+  No claim state proves that no request left; the claim alone cannot tell a
+  request that never left from one whose event never committed. The hold is
+  on that day only.
 
 A placement on another day, or before the removal, does not count. The undo
 changes nothing, the proposal stays `applied` (never `undone`), and the
@@ -274,6 +292,16 @@ Known coarseness: an unknown `schedule` event whose claim
 `_created_nothing` later released still blocks the undo; reconciliation
 settles it.
 
+### RV4-04: a refused session is not pending
+
+A session whose removal ended `NOT_REMOVED` (in `held_by`) is refused, not
+pending. `plan.pending_of` does not count it, so no "apply this proposal
+again" is shown and neither the card nor `doctor` offers an apply for it.
+`plan.refused_items` counts it. `describe_result` says "NOT put on Garmin ...
+file a new change". The card view carries `refused`, and the card shows
+"Not made as approved - file a new change" with no apply button. A repeat
+apply (a new approval) is refused again and writes nothing.
+
 ### R4-03: ledger replay under the writer lock
 
 `plan._replay_confirmed_cancellations` runs from `plan.read` (`_reconcile`),
@@ -284,8 +312,14 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   decision. It runs once outside the lock to find candidates, and again
   inside `write_guard.lock_for(store.path, blocking=False)`. Only the second
   decision is acted on. That is the linearization point: the ledger read,
-  the ordering check, the record update, the claim release and the file save
-  all happen under one holder.
+  the ordering check, the record update (compare-and-update, `only_if`) and
+  the claim release (compare-and-delete) all happen under one holder. The
+  replay does NOT save the proposal file: it updates the in-memory copy that
+  `plan.read` returns, and the file catches up when an apply or undo saves
+  it (`_finish`, under the same lock). The copy the replay mutates was read
+  from the file before the lock was taken; that is safe because every
+  durable write is decided by the in-lock ledger re-read and is conditional
+  on the current record and claim, not on the copy (RV4-07).
 - **Never waits for the replay.** When another thread or process holds the
   lock, `blocking=False` yields False at once and nothing is replayed. The
   next read, or the apply or undo itself (which holds the lock re-entrantly),
@@ -305,6 +339,23 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   files and Garmin. A crash between steps leaves the ledger ahead of the
   record or file; the next locked replay finishes it idempotently, and an
   unknown outcome stays unknown (fail closed).
+
+## Known limitations found by the R4 review (pre-existing, not changed)
+
+- **RV4-08: a crash after a confirmed schedule receipt.** The process can die
+  after the receipt was confirmed and before `record_proposal_item`. The
+  ownership is then not rebuilt from the confirmed receipt. It fails closed:
+  there is no second scheduling, and the undo never reports `undone` while
+  the entry is there. But the re-apply says "another apply is scheduling it",
+  and the undo says Garmin did not confirm the outcome, although the ledger
+  holds the receipt. Recovering the association from the receipt under the
+  lock is a separate item
+  (`tests/test_r4_review_probes.py::test_pr6_receipt_then_crash_never_duplicates_and_is_never_undone`).
+- **RV4-09: nested lock in `cleanup`.** `cleanup()` and
+  `write_authority_json(db=None)` lock `paths.db_path()`, which can nest
+  inside `store.path`'s lock. If the two paths differ (tests or a
+  misconfiguration), that is a theoretical lock-order inversion. In
+  production they are the same path. It was not introduced by R4.
 
 ## Known limitation: `_created_nothing` hints
 

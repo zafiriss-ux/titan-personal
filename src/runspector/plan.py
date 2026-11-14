@@ -551,7 +551,8 @@ def _held_until_its_day(store: Store | None, d: dict) -> bool:
 def _unsettled_file(store: Store | None, d: dict) -> bool:
     """The proposal still carries a cancellation or a put-back whose outcome is
     open: in the file itself, or (with a store) in the writer ledger and the
-    restore claim. Read-only."""
+    restore claim - or (RV4-01) a scheduling claim `sending`/`unknown` with no
+    `schedule` writer event, whose day only this file records. Read-only."""
     reps = [r for r in d.get("replaces") or [] if isinstance(r, dict)]
     if d.get("put_back_unresolved") or any(
             r.get("cancel_unresolved") or r.get("unclear") or r.get("restored") == "unknown"
@@ -564,7 +565,7 @@ def _unsettled_file(store: Store | None, d: dict) -> bool:
     ids += [ev.get("schedule_id") for action, op, ev in _write_guard.uncertain_effects(store, d["id"])
             if op == "unschedule"]
     return any(_write_guard.cancellation_unresolved(store, sid) for sid in ids if sid) \
-        or _put_back_unresolved(store, d["id"])
+        or _put_back_unresolved(store, d["id"]) or _eventless_schedule_claim(store, d)
 
 
 #: Fixed, not `strftime("%a")`: the preview must not change with the locale.
@@ -2595,30 +2596,89 @@ def _placed_after_removal(store: Store, proposal_id: str,
     return out
 
 
+def _open_schedule_claims(store: Store, *, proposal_id: str | None = None,
+                          exclude: str | None = None) -> list[tuple[str, int]]:
+    """`(proposal, item index)` of every scheduling claim still `sending` or
+    `unknown` - of one proposal, or of all but `exclude`. Read-only."""
+    sql = ("SELECT proposal_id, item_index FROM proposal_items WHERE item_index <= ? "
+           "AND state IN ('sending','unknown')")
+    args: tuple = (SCHEDULE_CLAIM_BASE,)
+    if proposal_id is not None:
+        sql, args = sql + " AND proposal_id = ?", args + (str(proposal_id),)
+    if exclude is not None:
+        sql, args = sql + " AND proposal_id <> ?", args + (str(exclude),)
+    with store._conn() as c:
+        rows = list(c.execute(sql, args))
+    return [(str(r["proposal_id"]), SCHEDULE_CLAIM_BASE - int(r["item_index"])) for r in rows]
+
+
+def _schedule_evented(rows: list[dict]) -> set[tuple[str, int]]:
+    """`(proposal, workout id)` of every `schedule` writer event in `rows`."""
+    out = set()
+    for e in rows:
+        if e["operation"] == "schedule":
+            try:
+                out.add((str(e["proposal"]), int(e["evidence"]["workout_id"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def _eventless_schedule_claim(store: Store | None, d: dict) -> bool:
+    """RV4-01, read-only: proposal file `d` has a scheduling claim still
+    `sending` or `unknown` with no `schedule` writer event for its workout.
+    The file is then the only durable record of that claim's DAY, so
+    `cleanup` keeps it (`_unsettled_file`)."""
+    if store is None or not isinstance(d.get("id"), str):
+        return False
+    claims = _open_schedule_claims(store, proposal_id=d["id"])
+    if not claims:
+        return False
+    evented = _schedule_evented(_ledger_rows(store, "proposal=? AND operation='schedule'",
+                                             (d["id"],)))
+    items = d.get("items") if isinstance(d.get("items"), list) else []
+    for _pid, idx in claims:
+        it = items[idx] if 0 <= idx < len(items) else None
+        try:
+            if isinstance(it, dict) and (d["id"], int(it.get("workout_id"))) in evented:
+                continue
+        except (TypeError, ValueError):
+            pass
+        return True
+    return False
+
+
 def _schedule_claims_in_flight(store: Store, proposal_id: str,
                                rows: list[dict]) -> list[tuple[str, str]]:
     """R4-02, read-only: `(proposal, day)` of every OTHER proposal's session
     whose scheduling claim is `sending` or `unknown` while the ledger holds no
     `schedule` event of that proposal for that workout - the request may have
-    gone out unrecorded. The day comes from that proposal's file; without a
-    readable file the day is unknown and the claim counts on every day (fail
-    closed)."""
-    with store._conn() as c:
-        claims = list(c.execute("SELECT proposal_id, item_index FROM proposal_items WHERE "
-                                "item_index <= ? AND state IN ('sending','unknown') AND "
-                                "proposal_id <> ?", (SCHEDULE_CLAIM_BASE, str(proposal_id))))
+    gone out unrecorded. A claim WITH such an event is decided by the ledger
+    rule in `_placed_after_removal` (its day, its order, its receipt).
+
+    The claim's day, from durable evidence only (RV4-01):
+
+    - the proposal's file, when it is readable and names the session;
+    - otherwise (the file is gone) the days of that proposal's `schedule`
+      writer events - a claim whose file was swept is counted on each of
+      them, never on every day. An unrelated unknown never holds an undo on
+      another day.
+    - no file AND no `schedule` event of that proposal: no day evidence at
+      all; the claim counts on every day (`"*"`, fail closed). NOT reachable
+      through the public API: `cleanup` keeps a file while it carries such an
+      eventless claim (`_eventless_schedule_claim`); only a file deleted or
+      corrupted outside the app leaves this state.
+
+    An eventless claim counts even when it is older than the removal (builder
+    decision on RV4-06): `sending` is set BEFORE `effect()` records its
+    event, and no claim state proves that no request was sent; a request
+    whose event never committed cannot be told apart by the claim alone."""
+    claims = _open_schedule_claims(store, exclude=proposal_id)
     if not claims:
         return []
-    evented = set()
-    for e in rows:
-        if e["operation"] == "schedule":
-            try:
-                evented.add((str(e["proposal"]), int(e["evidence"]["workout_id"])))
-            except (KeyError, TypeError, ValueError):
-                continue
+    evented = _schedule_evented(rows)
     out = []
-    for c in claims:
-        pid, idx = str(c["proposal_id"]), SCHEDULE_CLAIM_BASE - int(c["item_index"])
+    for pid, idx in claims:
         try:
             d = paths.read_json(_path(pid))
         except ValueError:
@@ -2626,7 +2686,10 @@ def _schedule_claims_in_flight(store: Store, proposal_id: str,
         items = d.get("items") if isinstance(d, dict) else None
         it = items[idx] if isinstance(items, list) and 0 <= idx < len(items) else None
         if not isinstance(it, dict):
-            out.append((pid, "*"))
+            days = sorted({str(e["evidence"].get("day") or "")[:10] for e in rows
+                           if e["operation"] == "schedule" and str(e["proposal"]) == pid
+                           and e["evidence"].get("day")})
+            out.extend((pid, day) for day in days or ["*"])
             continue
         try:
             if (pid, int(it.get("workout_id"))) in evented:
@@ -2769,10 +2832,20 @@ def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], 
                 retry = True
                 # R1-01A review E: retrying is a new undo, and that needs a new
                 # approval - which is refused once the athlete's data changed.
+                # RV4-05: and a decline that came back from INSIDE the write
+                # leaves its `schedule` event without a confirmed outcome, so
+                # the removal is no longer established (`_removal_established`
+                # (d)) and every later undo refuses to put it back. Say so;
+                # never promise a retry the guard will refuse.
+                retry_ok = _removal_established(store, proposal_id, r)
                 warnings.append(f"could not put \"{r.get('title')}\" back on {r['day']} "
-                                f"({_why(exc)}) - nothing was written. A new undo needs a new "
-                                f"approval; if that is refused, put it back in Garmin Connect "
-                                f"yourself if you still want it")
+                                f"({_why(exc)}) - nothing was written. " + (
+                                    "A new undo needs a new approval; if that is refused, put "
+                                    "it back in Garmin Connect yourself if you still want it"
+                                    if retry_ok else
+                                    "A new undo will not put it back (this attempt is on record "
+                                    "without a confirmed outcome) - put it back in Garmin "
+                                    "Connect yourself if you still want it"))
             else:
                 unclear = True
                 r["restored"], r["rev"] = "unknown", int(r.get("rev") or 0) + 1
@@ -2849,13 +2922,32 @@ def pending_of(p: dict, today: date | None = None) -> int:
     """Sessions an apply can still add: not yet uploaded AND scheduled, and
     neither unclear (a step that may have happened already - applying again is
     what would write it twice) nor on a day that has passed. This number is
-    the card's "put the remaining N on the watch" and `doctor`'s advice."""
+    the card's "put the remaining N on the watch" and `doctor`'s advice.
+
+    RV4-04: nor one REFUSED because the removal it depends on ended
+    `NOT_REMOVED` (`refused_items`): it can no longer be made as approved, an
+    apply would refuse it again, and only a new change can have it."""
     anchor = (today or paths.today()).isoformat()
     return sum(1 for idx, it in enumerate(p.get("items", [])) if not _is_placed(it)
                and not it.get("upload_unknown") and not it.get("schedule_unknown")
                and not it.get("taken_off_by")
                and not _held_by_unclear_restore(p, idx)
+               and not _refused(it)
                and str(it.get("day") or anchor) >= anchor)
+
+
+def _refused(it: dict) -> bool:
+    """RV4-04: the latest apply refused this session - a removal it depends on
+    (its own proposal's or, Option A, another's on its day) ended `NOT_REMOVED`
+    (`held_by`)."""
+    return not _is_placed(it) and any(
+        isinstance(h, dict) and h.get("state") == NOT_REMOVED for h in it.get("held_by") or [])
+
+
+def refused_items(p: dict) -> int:
+    """RV4-04: sessions of `p` the latest apply refused (`_refused`) - for the
+    card and `describe_result`: "file a new change", never "apply again"."""
+    return sum(1 for it in p.get("items") or [] if isinstance(it, dict) and _refused(it))
 
 
 def _held_by_unclear_restore(p: dict, idx: int) -> bool:
@@ -3010,6 +3102,12 @@ def describe_result(p: dict) -> str:
     if still and p.get("status") == "applied":
         lines.append(f"Still NOT on Garmin: {still} session(s) - apply this proposal again to "
                      f"add them; what is already there will not be written twice.")
+    refused = refused_items(p)
+    if refused:
+        # RV4-04: refused, not pending - applying again would refuse it again.
+        lines.append(f"NOT put on Garmin: {refused} session(s) - the entry each one replaces was "
+                     f"not taken off as approved; the change can no longer be made as approved "
+                     f"- file a new change.")
     lines.extend(f"  ! {w}" for w in warnings)
     applied = [it for it in p.get("items", []) if it.get("workout_id")]
     if applied and not warnings and all(it.get("verified") for it in applied):

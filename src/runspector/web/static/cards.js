@@ -500,12 +500,19 @@ async function approveNative(id, action) {
 /** R3 final review F-7: one plain line per session held back until another
  * entry is confirmed off - "<day> <name>: waits until <title> (<day>) is
  * confirmed off". Empty when nothing is held. */
+// plan.NOT_REMOVED: the removal a session depends on ended without being
+// taken off as approved - the session is refused, it does not wait (RV4-04).
+export const NOT_REMOVED = "not removed - file a new change";
+
 export function heldLines(p) {
   const held = Array.isArray(p && p.held) ? p.held : [];
-  return held.filter(h => h && Array.isArray(h.by) && h.by.length).map(h =>
-    `<div class="note proposal-warn proposal-held">${esc(h.day || "")} ${esc(h.name || "Session")}: waits until ${
-      esc(h.by.map(b => `${b.title || "a calendar entry"} (${b.day || h.day || "?"})`).join(", "))
-    } is confirmed off</div>`).join("");
+  return held.filter(h => h && Array.isArray(h.by) && h.by.length).map(h => {
+    const what = esc(h.by.map(b => `${b.title || "a calendar entry"} (${b.day || h.day || "?"})`).join(", "));
+    const refused = h.by.some(b => b && b.state === NOT_REMOVED);
+    return `<div class="note proposal-warn proposal-held">${esc(h.day || "")} ${esc(h.name || "Session")}: ${
+      refused ? `not added - ${what} was not taken off as approved; file a new change`
+        : `waits until ${what} is confirmed off`}</div>`;
+  }).join("");
 }
 
 export function renderProposal(p, opts = {}) {
@@ -533,6 +540,11 @@ export function renderProposal(p, opts = {}) {
       <p class="note proposal-warn">! ${esc(p.unsupported)}</p></div>`;
   }
   const applied = p.status === "applied" && pending === 0 && !retryOff;
+  // RV4-04: a session refused because its removal ended NOT_REMOVED is not
+  // pending - an apply would refuse it again. Nothing left to apply: no
+  // apply button, no "on Garmin" pill; "file a new change".
+  const refused = Number(p.refused || 0);
+  const blocked = refused > 0 && pending === 0 && !retryOff;
   const partial = p.status === "applied" && (pending > 0 || retryOff > 0);
   const can = opts.canApply !== false;
   // R1-01A review J: said on its own line, never lost among the warnings.
@@ -569,7 +581,10 @@ export function renderProposal(p, opts = {}) {
   // A change half done - the old day off, the new session not up - can be
   // tried again AND taken back (review: it offered no way back).
   const tookOff = change && Number(p.taken_off || 0) > 0;
-  const button = applied
+  const button = blocked
+    ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
+        p.status === "applied" || tookOff ? undo : ""}`
+    : applied
     ? `<span class="pill pill-ok">${change ? "Changed on Garmin" : `On Garmin${ids.length > 1
         ? ` · ${ids.length} workouts` : ids.length ? ` · workout ${esc(ids[0])}` : ""}${
         p.day ? ` · ${esc(p.day)}` : ""}`}</span>
@@ -586,7 +601,7 @@ export function renderProposal(p, opts = {}) {
              opts.applyHint ? esc(opts.applyHint) : "needs a Garmin login"}</span>`}`;
   // The safety net, next to the button that writes: what changes, and that
   // it can be taken back. Said only while there is something left to write.
-  const net = applied ? "" : p.can_undo === false
+  const net = applied || blocked ? "" : p.can_undo === false
     ? `<div class="note proposal-net">Only what is listed above goes to Garmin. This app cannot
        take it off again on your Garmin connection; you can remove it in Garmin Connect.</div>`
     : change

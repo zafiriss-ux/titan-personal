@@ -148,6 +148,9 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             "preview": p.get("preview") or "",
             "workouts": plan.workouts_of(p),
             "pending": plan.pending_of(p),
+            # RV4-04: refused (a removal ended NOT_REMOVED) - never offered
+            # as an apply; the card says "file a new change".
+            "refused": plan.refused_items(p),
             "warnings": list(p.get("warnings") or [])[:5]}
     # R1-01A D1/D2/D4: what the configured Garmin adapter can really do. No
     # button is offered for an effect it is known not to support.

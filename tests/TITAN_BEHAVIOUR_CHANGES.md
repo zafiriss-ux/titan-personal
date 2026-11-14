@@ -461,3 +461,65 @@ only: production code has none of these shapes.
   policy acceptance refused until reconciled (fail closed).
 - `_created_nothing` treats some exception classes and 4xx statuses as proof
   that nothing was sent, with no real-library contract basis.
+
+## Review of 4bd9b90 (R4 candidate, 2026-11-14): RV4-01 .. RV4-07
+
+Tests: `tests/test_r4_review_probes.py` (the reviewer's probes, with
+assertions that require the safe behaviour), one added worker check in
+`tests/test_r4_process_safety.py`, and one web test in `web-tests/cards.test.mjs`.
+
+### Behaviour changes from this round
+
+- RV4-01: a `sending`/`unknown` scheduling claim whose file was swept no
+  longer holds every undo on every day. Its day comes from that proposal's
+  `schedule` writer events. `cleanup` keeps a file while it carries an
+  eventless such claim. Only a claim with no file AND no event (a file
+  deleted outside the app) still counts on every day.
+- RV4-04: a session refused by a `NOT_REMOVED` removal is not counted by
+  `pending_of`. The summary says "NOT put on Garmin ... file a new change",
+  never "apply this proposal again". The card view gains `refused`, and the
+  card offers no apply.
+- RV4-05: the warning for a restore the provider declined inside the write
+  now says that a new undo will not put it back. The refusal itself is
+  unchanged.
+
+### Kept as is (decided)
+
+- RV4-06: an eventless claim older than the removal still blocks its day.
+  No claim state proves that no request was sent. The reviewer's probe
+  (which asked for the opposite) is kept with the fail-closed assertion.
+
+### Mutation adequacy (RV4-03)
+
+The reviewer's 13 survivors were re-run with the builder's copy of
+`mutate_rv4.py` on scratch copies of the tree, with the worker import fixed.
+Results:
+
+- **Killed through reachable states:** e3 (an id reused by a restore), e4
+  (an id reused for another workout after a hand deletion), e5 (an in-flight
+  claim on another day), h1 (an asyncio sibling task).
+- **Killed only at the contract level, on states the API does not reach:**
+  - c1, c2, c3 (`_removal_established` clause (c)): an apply-side
+    cancellation carries the entry's own (schedule id, workout id); undo
+    cancels only items; a complete undo is terminal (D4);
+  - g2: through the API, the one route found (a declined restore) is held
+    first by `_held_by_unclear_restore`;
+  - g3: an `unschedule` the ledger holds with an unchanged file needs a
+    crash between a proven no-op and the file save;
+  - f4: a row with `workout_id` set is always `done`, see below.
+- **Equivalent, survive:** f2, f3 (the claim release at the replay and undo
+  call sites made unconditional). In `Store`, the only statement that sets
+  `workout_id` also sets `state='done'` (`record_proposal_item`). Every
+  other UPDATE requires `workout_id IS NULL` or `state='in_flight'`. A
+  schedule association with a calendar id is written (`record_workout`)
+  only after that statement. So whenever the undo loop or the replay
+  releases the claim of an item it cancelled, the claim is either absent or
+  `done` for that item's workout (fixed per item index). A newer placement
+  could re-take the claim only after this release, and the replay is
+  stopped first by the later-schedule check (f5, f6 killed).
+- New mutants for this round (e6a/e6b/e6c, n1-n4): all killed.
+
+### Existing expectations changed
+
+- None. The process-safety workers now import `runspector` from the tree
+  the test sits in (RV4-02). Their assertions are unchanged.

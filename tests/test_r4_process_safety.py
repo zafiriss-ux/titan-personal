@@ -32,6 +32,10 @@ from pathlib import Path
 
 T = 30  # seconds per wait; a timeout is a failure
 _HERE = Path(__file__).resolve()
+#: RV4-02: the tree this file sits in. Workers import `runspector` from HERE,
+#: never from whatever editable install the interpreter carries: a copy of the
+#: tree (a mutant, another checkout) is tested against its own code.
+_SRC = _HERE.parents[1] / "src"
 
 
 # ═══ worker side ═════════════════════════════════════════════════════════════
@@ -361,7 +365,15 @@ def _worker_main(argv):
     STEPS[argv[0]](*argv[1:])
 
 
+@_step
+def where():
+    """RV4-02: which `runspector` this worker imported."""
+    import runspector
+    _emit("where", str(Path(runspector.__file__).resolve()))
+
+
 if __name__ == "__main__":
+    sys.path.insert(0, str(_SRC))     # before any `runspector` import (RV4-02)
     _worker_main(sys.argv[1:])
     sys.exit(0)
 
@@ -379,6 +391,15 @@ def home(tmp_path, monkeypatch):
     return h
 
 
+def _worker_os_env() -> dict:
+    """RV4-02: the worker's environment - this tree's `src` first on
+    PYTHONPATH (as tests/test_writer_lock_scope.py does), so the worker never
+    imports another tree's code."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(x for x in (str(_SRC), env.get("PYTHONPATH", "")) if x)
+    return env
+
+
 class _Worker:
     """One worker process. Its "@@" lines are read by a thread into a queue,
     so every wait is `queue.get(timeout=T)` - no polling, no sleeps."""
@@ -387,7 +408,7 @@ class _Worker:
         self.err = open(home / f"{step}-{os.getpid()}-{id(self)}.err", "w")  # noqa: SIM115
         self.proc = subprocess.Popen(
             [sys.executable, str(_HERE), step, *args], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=self.err, text=True, env=dict(os.environ),
+            stdout=subprocess.PIPE, stderr=self.err, text=True, env=_worker_os_env(),
             cwd=str(_HERE.parents[1]))
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
@@ -430,6 +451,19 @@ def _run(home, step, *args, rc=0):
 
 def _ctx_of(home):
     return json.loads((home / "ctx.json").read_text())
+
+
+# ── the code under test ─────────────────────────────────────────────────────
+
+def test_process_workers_import_runspector_from_this_tree(home):
+    """RV4-02: a worker runs THIS tree's `runspector` - the one in the `src`
+    beside these tests - never an editable install of another checkout; and
+    so does the test process (conftest). Otherwise the process evidence below
+    tests other code than the tree it sits in."""
+    import runspector
+    mine = (_SRC / "runspector" / "__init__.py").resolve()
+    assert Path(runspector.__file__).resolve() == mine
+    assert Path(_run(home, "where")) == mine
 
 
 # ── locking across processes ────────────────────────────────────────────────
