@@ -114,20 +114,35 @@ These commits change the policy digest again.
 ## Third audit remediation, 97b22fe (2026-11-13/14)
 
 - `1055bab` R3-01, R3-02 (`garmin.py`, `plan.py`, `write_guard.py`;
+  `tests/test_cancellation_contract.py`; three changed expectations in
+  `tests/test_tools.py`, `tests/test_week_changes.py`).
+- `ebb58ee` internal review round 1, F1-F3 (`plan.py`, `web/server.py`,
   `tests/test_cancellation_contract.py`).
-- `ebb58ee` internal review round 1, F1-F3 (`plan.py`, `web/server.py`).
 - `3ec89df` internal review probes (`tests/test_r3_review_probes.py`).
 - `68dbc17` Owner decision Option A, same-day dependency (`plan.py`,
   `web/server.py`; `tests/test_same_day_dependency.py`).
 - `f2db1e0`, `f591a6e`, `3b11b05`, `c51874a` Owner-approved process items:
-  `docs/WRITER_CONTRACTS.md`, response matrix, contract completeness check,
-  replacement-dependency checker.
+  `docs/WRITER_CONTRACTS.md`, `tests/test_writer_response_matrix.py`,
+  `tests/test_writer_contract_completeness.py`, `tests/dependency_check.py`
+  and `tests/test_dependency_checker.py`.
 - `7455426` internal review round 2, F-1..F-5 and F-7 (`plan.py`,
-  `web/server.py`, `web/static/cards.js`).
-- The commit adding this note: register, inventory (+233 ids), markers.
+  `web/server.py`, `web/static/cards.js`, `web-tests/cards.test.mjs`,
+  `docs/WRITER_CONTRACTS.md`, `tests/dependency_check.py`,
+  `tests/test_dependency_checker.py`, `tests/test_same_day_dependency.py`;
+  new `tests/test_r3_final_review_probes.py`, `tests/test_r3_final_fixes.py`).
+- `1118681` register, provenance, inventory (+233), R1-01A markers.
+- `190cb53` internal review round 3, N-1 and N-3..N-5 (`plan.py`,
+  `web/server.py`, `docs/WRITER_CONTRACTS.md`, `tests/dependency_check.py`,
+  `tests/test_writer_contract_completeness.py`; new
+  `tests/test_r3_rereview_probes.py`, `tests/test_r3_rereview_fixes.py`).
+- `c01981b` register, inventory (+18), stable id for the `object()` case in
+  `tests/test_cancellation_contract.py`.
+- The commit adding this list: review round 4, L-1 (`plan.py`
+  `changes_on_calendar`), L-2 (this list), L-3 (completeness test);
+  `tests/test_r3_final3_probes.py`; register; inventory.
 
-These commits change the policy digest again; approvals sealed before them
-cannot execute.
+Every commit above that changes `src/` changes the policy digest; approvals
+sealed before them cannot execute.
 
 ## Legacy TITAN feature matrix
 

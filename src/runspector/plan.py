@@ -469,9 +469,11 @@ def changes_on_calendar(store: Store, *, filed_by: str = "athlete", limit: int =
                                 for x in d["items"] + list(d.get("replaces") or [])):
             continue                     # all in the past: nothing to undo there (round 2)
         # Moved on by a later change, or its new day has had its day: its undo
-        # would put the old day back beside the session (iter).
-        if any(it.get("taken_off_by") or (it.get("schedule_id") and str(it.get("day")) < ahead)
-               for it in d["items"]):
+        # would put the old day back beside the session (iter). A kept file
+        # stays in view regardless (R3 final review L-1); undo keeps its own
+        # preflight refusals.
+        if not kept and any(it.get("taken_off_by") or (it.get("schedule_id") and str(it.get("day")) < ahead)
+                            for it in d["items"]):
             continue
         # R1-01A review J3: and while an undo is not complete - a day may
         # still hold a session of it, so the change stays in view.

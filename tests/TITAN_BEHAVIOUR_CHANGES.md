@@ -389,10 +389,19 @@ correcting the earlier claim: a file entry left unclear by a read that failed
 before the effect has no ledger event, so only the file source holds), N-3 LOW
 (a refused foreign removal stopped holding after the proposal TTL), N-4 LOW
 (a file kept by cleanup was on no surface), N-5 LOW (the contracts doc
-overstated reconciliation). Fixed in the commit after `1118681`; probes kept as
+overstated reconciliation). Fixed in `190cb53`; probes kept as
 `tests/test_r3_rereview_probes.py`. CTO decision on N-3: a refused or failed
 foreign removal holds same-day additions until its day has passed (date
 bounded), whatever the proposal TTL.
+
+Round 4 (final review of `c01981b`): N-1..N-5 confirmed (7 of 8 mutations
+caught); REQUEST CHANGES, LOW only. L-1 (a kept change with a placed item on a
+past day was still on no surface), L-2 (provenance list incomplete), L-3 (the
+completeness check's fail-closed default had no test; mutation N1d survived).
+Fixed in the commit after `c01981b`; probes kept as
+`tests/test_r3_final3_probes.py`. The reviewer's scanner blind-spot probe
+(module-level `garth`, `requests`, a non-literal `getattr`) is kept as evidence
+only: production code has none of these shapes.
 
 ### Rules now in force (R3-02 and the Owner's Option A decision)
 

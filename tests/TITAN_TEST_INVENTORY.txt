@@ -2383,3 +2383,10 @@ tests.test_writer_contract_completeness::test_the_scanner_flags_a_bypass[raw-con
 tests.test_writer_contract_completeness::test_the_scanner_flags_a_bypass[session-verb]
 tests.test_writer_contract_completeness::test_the_scanner_flags_a_bypass[unmapped-write-inside-an-effect]
 tests.test_writer_contract_completeness::test_the_scanner_flags_a_bypass[wrong-operation]
+# Added 2026-11-14 (internal review round 4 of c01981b): tests/test_r3_final3_probes.py (2),
+# completeness check fail-closed default (3).
+tests.test_r3_final3_probes::test_f3_kept_unsettled_change_with_a_past_placed_item_stays_listed
+tests.test_r3_final3_probes::test_f3_kept_unsettled_change_without_items_is_listed
+tests.test_writer_contract_completeness::test_an_unknown_provider_method_defaults_to_a_write[frobnicate_workout]
+tests.test_writer_contract_completeness::test_an_unknown_provider_method_defaults_to_a_write[connect_everything]
+tests.test_writer_contract_completeness::test_an_unknown_provider_method_defaults_to_a_write[workout]

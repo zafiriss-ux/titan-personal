@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -435,3 +436,14 @@ def test_our_wrapper_is_not_a_provider_call():
 def test_a_documented_operation_the_code_lacks_is_caught():
     extra = "## Effect `upload`\n## Effect `delete`\n"
     assert documented_operations(extra) - {"upload"} == {"delete"}
+
+
+@pytest.mark.parametrize("name", ["frobnicate_workout", "connect_everything", "workout"])
+def test_an_unknown_provider_method_defaults_to_a_write(monkeypatch, name):
+    """R3 final review L-3: the classification fails closed - a pinned method
+    that is neither a read pattern nor on the read allowlist is a write, even
+    when no one has listed it in _KNOWN_WRITES."""
+    real = _pinned_public_methods()
+    monkeypatch.setattr(sys.modules[__name__], "_pinned_public_methods", lambda: set(real) | {name})
+    assert not _is_read(name)
+    assert name in provider_write_methods()
