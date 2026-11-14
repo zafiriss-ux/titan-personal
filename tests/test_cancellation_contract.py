@@ -30,7 +30,10 @@ class _Crash(BaseException):
 _OBJ = object()
 TRUTHY = [{"status": "unknown"}, {"success": True}, "true", "OK", 1, [1], _OBJ]
 FALSY = [None, 0, "", [], {}]
-AMBIGUOUS = [pytest.param(a, id=f"{type(a).__name__}-{a!r}"[:40]) for a in TRUTHY + FALSY]
+# A stable id for the bare object(): its repr carries a memory address that
+# changes every run, and the test inventory needs the same id each time.
+AMBIGUOUS = [pytest.param(a, id="object-sentinel" if a is _OBJ else f"{type(a).__name__}-{a!r}"[:40])
+             for a in TRUTHY + FALSY]
 
 
 class _Cancel(FakeGarmin):

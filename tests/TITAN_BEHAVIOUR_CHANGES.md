@@ -381,6 +381,19 @@ session another change placed after the removal), F-5 LOW (coverage), F-6 LOW
 (this register), F-7 LOW (held sessions not on the card). Fixed in `7455426`
 and here; probes kept as `tests/test_r3_final_review_probes.py`.
 
+Round 3 (re-review of `7455426`, same reviewer): round-2 fixes confirmed
+(9 mutations, all caught); REQUEST CHANGES. N-1 MEDIUM (the completeness check
+missed raw transports such as `connectapi`, `garth`, attribute aliases and a
+write under the wrong effect operation), N-2 LOW (mutation G is NOT equivalent,
+correcting the earlier claim: a file entry left unclear by a read that failed
+before the effect has no ledger event, so only the file source holds), N-3 LOW
+(a refused foreign removal stopped holding after the proposal TTL), N-4 LOW
+(a file kept by cleanup was on no surface), N-5 LOW (the contracts doc
+overstated reconciliation). Fixed in the commit after `1118681`; probes kept as
+`tests/test_r3_rereview_probes.py`. CTO decision on N-3: a refused or failed
+foreign removal holds same-day additions until its day has passed (date
+bounded), whatever the proposal TTL.
+
 ### Rules now in force (R3-02 and the Owner's Option A decision)
 
 - Within one change, a removal and an addition on the same day are a
@@ -400,6 +413,9 @@ and here; probes kept as `tests/test_r3_final_review_probes.py`.
   change placed a session after that entry's confirmed removal.
 - The ledger replay of a confirmed cancellation never clears a later confirmed
   scheduling of the same id.
+- A refused or failed removal in another proposal holds until its day has
+  passed; `cleanup` keeps that file until then, and `changes_on_calendar`
+  lists a kept file with `kept_days`.
 
 ### Behaviour changes from this round
 
