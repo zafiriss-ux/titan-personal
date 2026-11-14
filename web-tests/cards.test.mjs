@@ -687,8 +687,9 @@ test("renderProposal: one plain line per held session (R3 final review F-7)", as
 test("renderProposal: a session refused by a NOT_REMOVED removal is not offered again (RV4-04)", async () => {
   const { renderProposal, heldLines, NOT_REMOVED } = await import("../src/runspector/web/static/cards.js");
   const flat = s => s.split(/\s+/).join(" ");
+  // Its OWN removal ended NOT_REMOVED (by.proposal is this card's id).
   const held = [{ day: "2026-06-12", name: "Easy run 30 min",
-                  by: [{ proposal: "p-a", schedule_id: 500001, state: NOT_REMOVED,
+                  by: [{ proposal: "p-20260612-090000-ab12", schedule_id: 500001, state: NOT_REMOVED,
                          title: "Easy run 40 min", day: "2026-06-12" }] }];
   // Two-session change: one placed, the swap refused - status applied, pending 0.
   const two = flat(renderProposal({ id: "p-20260612-090000-ab12", day: "2026-06-12", days: 2,
@@ -700,7 +701,7 @@ test("renderProposal: a session refused by a NOT_REMOVED removal is not offered 
   assert.match(two, /not added - Easy run 40 min \(2026-06-12\) was not taken off as approved; file a new change/);
   assert.match(two, /data-undo=/, "what was placed can still be taken back");
   // Its only session refused: still "open", nothing on Garmin - no apply, no undo.
-  const one = flat(renderProposal({ id: "p-20260612-090000-ab13", day: "2026-06-12", days: 1,
+  const one = flat(renderProposal({ id: "p-20260612-090000-ab12", day: "2026-06-12", days: 1,
     status: "open", change: true, filed_by: "athlete", notes: [], pending: 0, retry_off: 0,
     refused: 1, taken_off: 0, workouts: [], preview: "…", held }));
   assert.doesNotMatch(one, /data-apply=|data-undo=/);
@@ -712,5 +713,23 @@ test("renderProposal: a session refused by a NOT_REMOVED removal is not offered 
   assert.match(waiting, /data-apply=/);
   assert.match(waiting, /waits until Easy run 40 min \(2026-06-12\) is confirmed off/);
   assert.equal(NOT_REMOVED, "not removed - file a new change");
-  assert.doesNotMatch(flat(heldLines({ held })), /waits until/);
+  assert.doesNotMatch(flat(heldLines({ id: "p-20260612-090000-ab12", held })), /waits until/);
+});
+
+test("renderProposal: ANOTHER change's NOT_REMOVED removal holds, never refuses for good (RV4-10)", async () => {
+  const { renderProposal, heldLines, NOT_REMOVED } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const held = [{ day: "2026-06-12", name: "Easy run 30 min",
+                  by: [{ proposal: "p-20260612-080000-0b0b", schedule_id: 500001, state: NOT_REMOVED,
+                         title: "Easy run 40 min", day: "2026-06-12" }] }];
+  // The server counts it pending (not refused): the apply stays offered.
+  const html = flat(renderProposal({ id: "p-20260612-090000-ab15", day: "2026-06-12", days: 1,
+    status: "open", change: true, filed_by: "athlete", notes: [], pending: 1, retry_off: 0,
+    refused: 0, taken_off: 0, workouts: [], preview: "…", held }));
+  assert.match(html, /data-apply=/);
+  assert.doesNotMatch(html, /Not made as approved|file a new change/);
+  assert.match(html, /waits - Easy run 40 min \(2026-06-12\) was not taken off as approved by another change; it is put on only once that change is undone or the day has passed/);
+  // The same held line on the card of the change that owns the removal: refused.
+  const own = flat(heldLines({ id: "p-20260612-080000-0b0b", held }));
+  assert.match(own, /not added - Easy run 40 min \(2026-06-12\) was not taken off as approved; file a new change/);
 });

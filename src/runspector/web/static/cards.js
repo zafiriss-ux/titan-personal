@@ -501,17 +501,26 @@ async function approveNative(id, action) {
  * entry is confirmed off - "<day> <name>: waits until <title> (<day>) is
  * confirmed off". Empty when nothing is held. */
 // plan.NOT_REMOVED: the removal a session depends on ended without being
-// taken off as approved - the session is refused, it does not wait (RV4-04).
+// taken off as approved. Its OWN proposal's: the session is refused for good
+// (RV4-04). ANOTHER proposal's: it waits while that change stands - until it
+// is undone or the day has passed (RV4-10); the apply stays offered.
 export const NOT_REMOVED = "not removed - file a new change";
 
 export function heldLines(p) {
   const held = Array.isArray(p && p.held) ? p.held : [];
+  const mine = p && p.id;
+  const name = b => `${b.title || "a calendar entry"} (${b.day || "?"})`;
   return held.filter(h => h && Array.isArray(h.by) && h.by.length).map(h => {
-    const what = esc(h.by.map(b => `${b.title || "a calendar entry"} (${b.day || h.day || "?"})`).join(", "));
-    const refused = h.by.some(b => b && b.state === NOT_REMOVED);
-    return `<div class="note proposal-warn proposal-held">${esc(h.day || "")} ${esc(h.name || "Session")}: ${
-      refused ? `not added - ${what} was not taken off as approved; file a new change`
-        : `waits until ${what} is confirmed off`}</div>`;
+    const by = h.by.map(b => ({ ...b, day: b.day || h.day }));
+    const own = by.filter(b => b && b.state === NOT_REMOVED && b.proposal === mine);
+    const foreign = by.filter(b => b && b.state === NOT_REMOVED && b.proposal !== mine);
+    const text = own.length
+      ? `not added - ${esc(own.map(name).join(", "))} was not taken off as approved; file a new change`
+      : foreign.length
+      ? `waits - ${esc(foreign.map(name).join(", "))} was not taken off as approved by another change; ` +
+        `it is put on only once that change is undone or the day has passed`
+      : `waits until ${esc(by.map(name).join(", "))} is confirmed off`;
+    return `<div class="note proposal-warn proposal-held">${esc(h.day || "")} ${esc(h.name || "Session")}: ${text}</div>`;
   }).join("");
 }
 
@@ -540,8 +549,9 @@ export function renderProposal(p, opts = {}) {
       <p class="note proposal-warn">! ${esc(p.unsupported)}</p></div>`;
   }
   const applied = p.status === "applied" && pending === 0 && !retryOff;
-  // RV4-04: a session refused because its removal ended NOT_REMOVED is not
-  // pending - an apply would refuse it again. Nothing left to apply: no
+  // RV4-04: a session refused because its OWN proposal's removal ended
+  // NOT_REMOVED is not pending - an apply would refuse it again (`refused`
+  // counts only those, RV4-10). Nothing left to apply: no
   // apply button, no "on Garmin" pill; "file a new change".
   const refused = Number(p.refused || 0);
   const blocked = refused > 0 && pending === 0 && !retryOff;

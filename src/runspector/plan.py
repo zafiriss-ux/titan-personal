@@ -2131,13 +2131,18 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
             any(o["state"] == "unsettled" for o in other)
         refused = [r for r in rel if state_of[id(r)] == NOT_REMOVED] + \
             [o for o in other if o["state"] == NOT_REMOVED]
+        # RV4-10: only THIS proposal's own NOT_REMOVED removal makes it final.
+        # Another proposal's holds the day while that change stands (until it
+        # is undone or the day has passed, N-3) - refused now, not for good.
+        own_refused = any(state_of[id(r)] == NOT_REMOVED for r in rel)
         # Visible in the proposal's execution state: which removal holds it.
         it["held_by"] = ([{"proposal": proposal_id, "schedule_id": r.get("schedule_id"),
                            "day": r.get("day"), "state": state_of[id(r)]} for r in rel]
                          + [{"proposal": o["proposal"], "schedule_id": o["schedule_id"],
                              "day": it["day"], "state": o["state"]} for o in other])
         what = [f"\"{r.get('title')}\" on {r.get('day')}" for r in rel] + \
-               [f"\"{o['title']}\" on {it['day']} (proposal {o['proposal']}, {o['state']}"
+               [f"\"{o['title']}\" on {it['day']} (proposal {o['proposal']}, "
+                + ("not removed as approved" if o["state"] == NOT_REMOVED else o["state"])
                 + (f"; day from {o['day_source']}" if o.get("day_source") not in
                    (None, "proposal", "Garmin's calendar row") else "") + ")"
                 for o in other]
@@ -2148,15 +2153,22 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
                "Connect; operator reconciliation required" if unsettled else
                " was not taken off by this app (the calendar no longer held what was approved, "
                "or it was skipped) - this session is NOT added beside it; the change can no "
-               "longer be made as approved - file a new change" if refused else
+               "longer be made as approved - file a new change" if own_refused else
+               " was not taken off as approved by that change - this session is NOT added "
+               "beside it while that change stands (until it is undone or its day has passed)"
+               if refused else
                " has not come off - it is put on only once that is confirmed off"))
         if unsettled and not failed_first:
             failed_first = ("not complete: a session that replaces an entry is not put on Garmin "
                             "while that entry may still be on the calendar - check Garmin Connect")
-        elif refused and not failed_first:
+        elif own_refused and not failed_first:
             failed_first = ("not complete: a session that replaces an entry was not put on "
                             "Garmin because that entry was not taken off as approved - file a "
                             "new change")
+        elif refused and not failed_first:
+            failed_first = ("not complete: a session is not put on Garmin while another "
+                            "change's removal on its day was not taken off as approved - it "
+                            "waits until that change is undone or the day has passed")
     for i in pending:
         if i not in waiting:
             p["items"][i]["held_by"] = []      # cleared on save (`_finish`)
@@ -2628,7 +2640,9 @@ def _eventless_schedule_claim(store: Store | None, d: dict) -> bool:
     """RV4-01, read-only: proposal file `d` has a scheduling claim still
     `sending` or `unknown` with no `schedule` writer event for its workout.
     The file is then the only durable record of that claim's DAY, so
-    `cleanup` keeps it (`_unsettled_file`)."""
+    `cleanup` keeps it (`_unsettled_file`). RV4-11: the claim is never
+    resolved by the app, so such a file is kept until operator reconciliation
+    exists - the same policy as the other unsettled kept files."""
     if store is None or not isinstance(d.get("id"), str):
         return False
     claims = _open_schedule_claims(store, proposal_id=d["id"])
@@ -2669,10 +2683,13 @@ def _schedule_claims_in_flight(store: Store, proposal_id: str,
       eventless claim (`_eventless_schedule_claim`); only a file deleted or
       corrupted outside the app leaves this state.
 
-    An eventless claim counts even when it is older than the removal (builder
-    decision on RV4-06): `sending` is set BEFORE `effect()` records its
-    event, and no claim state proves that no request was sent; a request
-    whose event never committed cannot be told apart by the claim alone."""
+    An eventless claim counts even when it is older than the removal - kept
+    fail closed BY CHOICE (RV4-06, RV4-12). `effect()` commits its `unknown`
+    event BEFORE it yields to the provider call, and every scheduling request
+    goes through it (`garmin.schedule`), so a missing event does show that no
+    request was sent. The claim is held anyway because nothing in the app
+    resolves such a claim yet: settling it is a reconciliation matter. The
+    hold is on that day only."""
     claims = _open_schedule_claims(store, exclude=proposal_id)
     if not claims:
         return []
@@ -2924,30 +2941,36 @@ def pending_of(p: dict, today: date | None = None) -> int:
     what would write it twice) nor on a day that has passed. This number is
     the card's "put the remaining N on the watch" and `doctor`'s advice.
 
-    RV4-04: nor one REFUSED because the removal it depends on ended
-    `NOT_REMOVED` (`refused_items`): it can no longer be made as approved, an
-    apply would refuse it again, and only a new change can have it."""
+    RV4-04: nor one REFUSED because its OWN proposal's removal it depends on
+    ended `NOT_REMOVED` (`refused_items`): it can no longer be made as
+    approved, an apply would refuse it again, and only a new change can have
+    it. A hold by ANOTHER proposal's removal is not final (RV4-10): counted."""
     anchor = (today or paths.today()).isoformat()
     return sum(1 for idx, it in enumerate(p.get("items", [])) if not _is_placed(it)
                and not it.get("upload_unknown") and not it.get("schedule_unknown")
                and not it.get("taken_off_by")
                and not _held_by_unclear_restore(p, idx)
-               and not _refused(it)
+               and not _refused(it, p.get("id"))
                and str(it.get("day") or anchor) >= anchor)
 
 
-def _refused(it: dict) -> bool:
-    """RV4-04: the latest apply refused this session - a removal it depends on
-    (its own proposal's or, Option A, another's on its day) ended `NOT_REMOVED`
-    (`held_by`)."""
-    return not _is_placed(it) and any(
-        isinstance(h, dict) and h.get("state") == NOT_REMOVED for h in it.get("held_by") or [])
+def _refused(it: dict, proposal_id: str | None) -> bool:
+    """RV4-04/RV4-10: the latest apply refused this session for good - a
+    removal of ITS OWN proposal it depends on ended `NOT_REMOVED`
+    (`held_by`). Another proposal's `NOT_REMOVED` removal on its day (Option
+    A) only holds it while that change stands - the session stays pending,
+    and the apply refuses it again while the hold is live."""
+    return not _is_placed(it) and proposal_id is not None and any(
+        isinstance(h, dict) and h.get("state") == NOT_REMOVED and h.get("proposal") == proposal_id
+        for h in it.get("held_by") or [])
 
 
 def refused_items(p: dict) -> int:
-    """RV4-04: sessions of `p` the latest apply refused (`_refused`) - for the
-    card and `describe_result`: "file a new change", never "apply again"."""
-    return sum(1 for it in p.get("items") or [] if isinstance(it, dict) and _refused(it))
+    """RV4-04: sessions of `p` the latest apply refused for good (`_refused`)
+    - for the card and `describe_result`: "file a new change", never "apply
+    again"."""
+    return sum(1 for it in p.get("items") or []
+               if isinstance(it, dict) and _refused(it, p.get("id")))
 
 
 def _held_by_unclear_restore(p: dict, idx: int) -> bool:

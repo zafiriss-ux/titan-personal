@@ -486,8 +486,14 @@ assertions that require the safe behaviour), one added worker check in
 ### Kept as is (decided)
 
 - RV4-06: an eventless claim older than the removal still blocks its day.
-  No claim state proves that no request was sent. The reviewer's probe
-  (which asked for the opposite) is kept with the fail-closed assertion.
+  This is kept fail closed by choice. `effect()` commits its event before
+  the provider call, so a missing event does show that nothing was sent
+  (RV4-12 corrected the earlier rationale). The claim is held because
+  nothing resolves it yet; that is a reconciliation matter. The reviewer's
+  probe (which asked for the opposite) is kept with the fail-closed
+  assertion.
+- RV4-11: a file kept for an eventless claim is never released until
+  reconciliation exists (documented, unchanged).
 
 ### Mutation adequacy (RV4-03)
 
@@ -523,3 +529,14 @@ Results:
 
 - None. The process-safety workers now import `runspector` from the tree
   the test sits in (RV4-02). Their assertions are unchanged.
+
+## Re-review of 5c6bb56 (2026-11-14): RV4-10 .. RV4-12
+
+- RV4-10: only a session's OWN `NOT_REMOVED` removal refuses it for good
+  (`plan._refused`, `refused_items`, server `refused`, card). A session held
+  by another change's `NOT_REMOVED` removal stays pending. The card says it
+  waits and keeps the apply; the apply warning says "while that change
+  stands". While the hold is live, the apply still writes nothing. The
+  RV4-04 web test now names the card's own proposal in `held` (an own
+  refusal, as it meant); its assertions are unchanged.
+- RV4-11, RV4-12: documentation only (see WRITER_CONTRACTS, R4-02).

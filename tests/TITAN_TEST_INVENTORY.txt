@@ -2467,3 +2467,6 @@ tests.test_r4_undo_unknown_placement::test_the_checker_flags_a_put_back_beside_a
 tests.test_r4_undo_unknown_placement::test_the_checker_flags_a_put_back_beside_an_unknown_placement[unknown-before-removal]
 tests.test_r4_undo_unknown_placement::test_the_checker_passes_the_refused_undo
 tests.test_r4_undo_unknown_placement::test_the_dependency_checker_flags_a_put_back_beside_an_unknown_placement_from_the_store
+# 2026-11-14 R4 (fourth audit) remediation, re-review of 5c6bb56 (RV4-10): tests/test_r4_review_probes.py (2).
+tests.test_r4_review_probes::test_a_live_foreign_refusal_holds_the_day_and_says_it_waits
+tests.test_r4_review_probes::test_n3_a_foreign_refusal_that_cleared_is_offered_and_applies

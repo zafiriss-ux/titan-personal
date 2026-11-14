@@ -14,7 +14,11 @@ whose mutants survived (RV4-03).
 - RV4-05: a restore the provider declined from inside the write says that a
   new undo will NOT put it back (the block itself is unchanged).
 - RV4-06: an eventless claim older than the removal keeps blocking its day
-  (builder decision: no claim state proves no request was sent).
+  (kept fail closed by choice: nothing resolves such a claim yet - a
+  reconciliation matter; the missing event itself shows nothing was sent,
+  RV4-12).
+- RV4-10: only a session's OWN `NOT_REMOVED` removal refuses it for good;
+  another change's holds it while that change stands.
 
 Garmin is always a FakeGarmin-derived double; no network, no sleeps.
 """
@@ -215,9 +219,11 @@ def test_no_day_evidence_at_all_fails_closed_on_every_day(store, today, monkeypa
 
 def test_pr2_an_eventless_claim_older_than_the_removal_still_blocks_its_day(
         store, today, monkeypatch):
-    """The reviewer's probe asked for the opposite. Kept fail closed: the
-    claim is 'sending' BEFORE `effect()` records its event, and no claim state
-    proves that no request left; the hold is on that day only."""
+    """The reviewer's probe asked for the opposite. Kept fail closed by
+    choice: `effect()` commits its event before the provider call, so the
+    missing event shows nothing was sent (RV4-12) - but nothing resolves
+    such a claim yet (a reconciliation matter); the hold is on that day
+    only."""
     fake = _Cancel()
     day, w1, sid1 = _place(store, today, fake, 2)
     b = _add(store, today, day)
@@ -566,3 +572,76 @@ def test_the_card_names_the_refused_state_as_plan_does():
     from pathlib import Path
     js = (Path(plan.__file__).parent / "web" / "static" / "cards.js").read_text()
     assert f'export const NOT_REMOVED = "{plan.NOT_REMOVED}";' in js
+
+
+# ── RV4-10: another change's NOT_REMOVED holds while it stands, not for good ─
+
+def _foreign_refusal(store, today):
+    """B's change of the entry on D ends NOT_REMOVED (its target changed);
+    C's independent add on D is then held by B (Option A)."""
+    fake = _Cancel()
+    day, w1, sid1 = _place(store, today, fake, 2)
+    b = plan.propose_change(store, [{"schedule_id": sid1, "action": "change", "kind": "easy",
+                                     "minutes": 30},
+                                    {"action": "add", "day": (day + timedelta(days=2)).isoformat(),
+                                     "kind": "easy", "minutes": 30}], today=today)
+    fake.data["schedule"][sid1]["workoutId"] = 777_010
+    _sync_mirror(store, fake, today)
+    owner_apply(store, fake, b["id"], today=today)
+    c = plan.propose_change(store, [{"action": "add", "day": day.isoformat(), "kind": "easy",
+                                     "minutes": 30}], today=today)
+    fake.data["calls"] = {}
+    oc = owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 0 and _calls(fake, "schedule") == 0, oc
+    assert _on_day(fake, day) == [777_010]
+    return fake, day, b, c, oc
+
+
+def _offered_as_waiting(store, c, b):
+    from runspector.web import server
+    rc = plan.read(c["id"], store)
+    assert rc["items"][0]["held_by"][0]["proposal"] == b["id"]
+    assert rc["items"][0]["held_by"][0]["state"] == plan.NOT_REMOVED
+    assert plan.pending_of(rc) == 1 and plan.refused_items(rc) == 0
+    text = plan.describe_result(rc)
+    assert "NOT put on Garmin" not in text and "can no longer be made" not in text, text
+    view = server._proposal_view(rc, c["id"])
+    assert view["pending"] == 1 and view["refused"] == 0, view
+    return rc
+
+
+def test_a_live_foreign_refusal_holds_the_day_and_says_it_waits(store, today):
+    """The control: while B stands, C is held (R4-01 across proposals, N-3) -
+    an apply writes nothing - and it is told to wait, not to file a new
+    change."""
+    fake, day, b, c, oc = _foreign_refusal(store, today)
+    assert "waits until that change is undone" in oc["error"], oc
+    assert "file a new change" not in oc["error"], oc
+    told = [w for w in oc["warnings"] if b["id"] in w and "NOT added beside it" in w]
+    assert told and all("while that change stands" in w and "file a new change" not in w
+                        for w in told), oc
+    _offered_as_waiting(store, c, b)
+    fake.data["calls"] = {}
+    again = owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 0 and _calls(fake, "schedule") == 0, again
+    assert _on_day(fake, day) == [777_010]
+    _offered_as_waiting(store, c, b)
+
+
+def test_n3_a_foreign_refusal_that_cleared_is_offered_and_applies(store, today):
+    """The reviewer's N3: B is undone, so B holds D no longer. C was never
+    refused for good: it stays pending (the card offers the apply), and the
+    apply now puts it on beside the changed entry (Option A)."""
+    fake, day, b, c, oc = _foreign_refusal(store, today)
+    ub = owner_undo(store, fake, b["id"], today=today)
+    assert ub.get("status") == "undone", ub
+    assert plan._removals_elsewhere(store, c["id"], {day.isoformat()}) == {}
+    _offered_as_waiting(store, c, b)
+    fake.data["calls"] = {}
+    oc2 = owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 1 and _calls(fake, "schedule") == 1, oc2
+    assert not oc2.get("error"), oc2
+    wc = oc2["items"][0]["workout_id"]
+    assert sorted(_on_day(fake, day)) == sorted([777_010, wc])
+    rc = plan.read(c["id"], store)
+    assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 0 and rc["status"] == "applied"

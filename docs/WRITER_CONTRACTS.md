@@ -275,11 +275,21 @@ proposal, after this entry's confirmed removal (ledger order):
     Only a file deleted or corrupted outside the app leaves it
     (`tests/test_r4_review_probes.py::test_no_day_evidence_at_all_fails_closed_on_every_day`).
 
-  An eventless claim counts even when it is older than the removal (RV4-06,
-  kept fail closed). `sending` is set before `effect()` records its event.
-  No claim state proves that no request left; the claim alone cannot tell a
-  request that never left from one whose event never committed. The hold is
-  on that day only.
+  An eventless claim counts even when it is older than the removal. This is
+  kept fail closed by choice (RV4-06, corrected by RV4-12). `effect()`
+  commits its `unknown` event before it yields to the provider call
+  (`Store._conn` commits on exit; the `writer_events` INSERT precedes the
+  `yield`). Every scheduling request goes through it: `garmin.schedule` is
+  the only caller of `schedule_workout`. So a missing event does show that
+  no request was sent. The claim is held anyway because nothing in the app
+  resolves such a claim yet; settling it is a reconciliation matter. The
+  hold is on that day only.
+
+  RV4-11: a file `cleanup` keeps for an eventless claim is never released.
+  No API path resolves the claim, so the file stays, and the change stays in
+  `changes_on_calendar` with its `kept_days`, until operator reconciliation
+  exists. This is the policy of every other unsettled kept file. It holds
+  nothing beyond its own day.
 
 A placement on another day, or before the removal, does not count. The undo
 changes nothing, the proposal stays `applied` (never `undone`), and the
@@ -301,6 +311,15 @@ again" is shown and neither the card nor `doctor` offers an apply for it.
 file a new change". The card view carries `refused`, and the card shows
 "Not made as approved - file a new change" with no apply button. A repeat
 apply (a new approval) is refused again and writes nothing.
+
+RV4-10: this is final only for the session's OWN proposal's removal. A
+session held by ANOTHER proposal's `NOT_REMOVED` removal on its day
+(Option A) stays pending. The card keeps the apply and says the session
+waits until that change is undone or the day has passed (N-3). While that
+hold is live, the apply refuses it again and writes nothing (R4-01
+unchanged); the warning says "while that change stands", never "file a new
+change". Once the other change is undone, the apply puts it on. The held
+line is the last apply's record (`held_by`); it is not recomputed on read.
 
 ### R4-03: ledger replay under the writer lock
 
