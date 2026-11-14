@@ -147,14 +147,24 @@ How the code applies it:
   means a step changed the entry (`rev > 0`), its outcome is unclear, or the
   writer ledger holds an `unschedule` event for it. A removal never approved
   or never tried holds nothing (R3 final review F-2). The refused and failed
-  part comes from live proposal files (not undone, open ones unexpired).
+  part comes from the proposal files (not undone). By CTO decision (R3
+  re-review N-3), such a removal holds until its own day has passed; the
+  other proposal's TTL does not matter. `cleanup()` keeps that file until
+  the day has passed and may delete it afterwards, so the hold is
+  date-bounded and never permanent (`plan._held_until_its_day`).
 - **Unsettled removals come from the ledger.** Every apply-side cancellation
   that `write_guard.cancellation_unresolved` still reports holds its day,
   whatever became of the proposal file or its TTL
   (`plan._unsettled_removals`, F-3). The day is Garmin's own row in the
   event's evidence; failing that, the confirmed schedule receipt; then the
-  app's workout record; failing all, every requested day. `cleanup()` keeps
-  a proposal file that still carries an unsettled cancellation or put-back.
+  app's workout record; failing all, every requested day. That last fallback
+  is unreachable through production paths: `garmin.unschedule` records
+  Garmin's own calendar row, and `write_guard.owner_target` sends nothing
+  without a confirmed schedule receipt, which names the day. `cleanup()`
+  keeps a proposal file that still carries an unsettled cancellation or
+  put-back. Every file kept past the TTL stays in view:
+  `plan.changes_on_calendar` lists it with `kept_days`, the days it still
+  concerns (R3 re-review N-4).
 - **Independence.** An addition on a day with no such removal is independent
   and goes ahead. Two sessions on one day are allowed.
 - **Visibility.** A held item carries `held_by` (proposal, schedule id, day,
@@ -173,14 +183,20 @@ How the code applies it:
   is refused before any write when another proposal placed a session on that
   day *after* the entry's confirmed removal (ledger order) and that session
   is still on the calendar. A session placed before the removal does not
-  block.
+  block. This preflight is deliberately conservative: it also refuses beside
+  a later session that was genuinely independent, because splitting a
+  change over two proposals proves nothing about independence. The athlete
+  undoes the later change first.
 - **Ledger replay.** A confirmed cancellation recorded only in the ledger is
   replayed into the proposal only when it is later than every confirmed
   scheduling of the same schedule id and workout (F-1). A schedule id that
   Garmin handed out again is never cleared by an older cancellation.
 - **Retry.** After a proven no-effect, apply or undo may send again. After an
-  unknown outcome, nothing is sent again. Reconciliation is the operator's
-  (`write_guard.recovery_status`).
+  unknown outcome, nothing is sent again. Reconciliation is the operator's.
+  `write_guard.recovery_status` is a read-only diagnosis: it reports the
+  local state, the anchor, Garmin's calendar and the unresolved claims, and
+  changes nothing. No tool settles an `unknown` writer event yet. How an
+  unknown event is settled is an open Owner question.
 - **Approvals given before a rule change.** Any code change is a new policy
   (`write_guard.policy_digest`). The writer stays disabled until
   `write_guard.accept_policy`, which bumps the revision and voids grants.

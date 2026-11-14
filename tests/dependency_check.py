@@ -14,7 +14,8 @@ Applied with the Owner's Option A semantics, and written independently of
   and every removal on D of another live proposal (not undone, filed before
   the session was scheduled, not put back) whose cancellation was ATTEMPTED
   before the session was scheduled (R3 final review F-2: a removal never
-  approved or never tried holds nothing);
+  approved or never tried holds nothing), until that removal's own day has
+  passed (R3 re-review N-3: the other proposal's TTL does not matter);
 - undo: putting a replaced entry back requires every placed session of P that
   took its place (same relation) to have come off first - and (R3 final
   review F-4) every session of ANOTHER proposal scheduled on the same day
@@ -103,7 +104,7 @@ def _related(p: dict, idx: int, r: dict) -> bool:
 
 
 def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
-               authorized: frozenset = frozenset()) -> list[str]:
+               authorized: frozenset = frozenset(), today: str | None = None) -> list[str]:
     """Every scheduling or put-back in `log` that ran before a removal it
     depends on was confirmed. `proposals` are the proposals as they stand
     (with their workout ids); `confirmed` the workout ids the ledger confirms
@@ -140,9 +141,12 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
                     continue
                 if filed_at.get(q["id"], -1) > n:
                     continue                      # filed after this session went up
+                # R3 re-review N-3: a refused or failed removal elsewhere is
+                # a prerequisite until ITS day has passed (`today`).
                 need += [(q["id"], r) for r in q.get("replaces") or []
                          if r.get("day") == e[2] and r.get("restored") is not True
-                         and attempted_before(r.get("workout_id"), n)]
+                         and attempted_before(r.get("workout_id"), n)
+                         and (today is None or str(r.get("day")) >= today)]
             for pid, r in need:
                 if not r.get("workout_id") or not off_before(int(r["workout_id"]), n):
                     out.append(f"log[{n}]: workout {e[1]} scheduled on {e[2]} for {p['id']} while "
@@ -172,8 +176,9 @@ def violations(log: list[tuple], proposals: list[dict], confirmed: set[int], *,
 
 def assert_replacement_dependency(store, fake: LoggingGarmin, proposal_ids, *,
                                   authorized: frozenset = frozenset()) -> None:
-    from runspector import plan
+    from runspector import paths, plan
 
     proposals = [d for d in (plan.read(pid, store) for pid in proposal_ids) if d]
-    found = violations(fake.log, proposals, confirmed_cancellations(store), authorized=authorized)
+    found = violations(fake.log, proposals, confirmed_cancellations(store), authorized=authorized,
+                       today=paths.today().isoformat())
     assert not found, "replacement dependency violated:\n" + "\n".join(found)

@@ -31,19 +31,81 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "runspector"
 DOC = ROOT / "docs" / "WRITER_CONTRACTS.md"
 
-#: A public provider method whose name says it changes something.
-_WRITE_NAME = re.compile(r"^(upload|schedule|unschedule|reschedule|delete|add|set|update|create|"
-                         r"remove|push|send|request_reload|import|copy|move|confirm|"
-                         r"conditional)(_|$)")
+#: R3 re-review N-1: FAIL CLOSED. A public method of the pinned
+#: `garminconnect.Garmin` is a READ only when its name matches this pattern or
+#: it is on `_READ_ALLOWLIST`; every other public method is a WRITE - the raw
+#: transports (`connectapi`, `connectwebproxy`, `query_garmin_graphql`)
+#: and `request_report` included.
+_READ_NAME = re.compile(r"^(get|download|search|count)_")
+
+#: Reads whose names do not match `_READ_NAME`, each with its reason.
+_READ_ALLOWLIST = {
+    "download": "fetches a file from Garmin; changes nothing on the account",
+    "login": "opens the authenticated session; changes no account data",
+    "resume_login": "completes the MFA step of the login; changes no account data",
+    "logout": "drops the local session; changes no account data",
+    "now": "local clock helper; no request",
+    "today": "local date helper; no request",
+}
+
+#: Every write the pinned client offers today, named explicitly so a NEW
+#: pinned method fails `test_every_pinned_method_is_classified` until someone
+#: decides what it is. The scanner does not depend on this list: anything not
+#: a read is a write.
+_KNOWN_WRITES = frozenset({
+    "add_body_composition", "add_gear_to_activity", "add_hydration_data", "add_jetlag_trip",
+    "add_weigh_in", "add_weigh_in_with_timestamps", "confirm_menstrual_period_start",
+    "connectapi", "connectwebproxy", "convert_activity_to_course", "copy_workout",
+    "create_calendar_event", "create_calendar_note", "create_course", "create_gear",
+    "create_manual_activity", "create_manual_activity_from_json", "delete_activity",
+    "delete_blood_pressure", "delete_calendar_event", "delete_calendar_note", "delete_course",
+    "delete_gear", "delete_jetlag_trip", "delete_training_plan", "delete_weigh_in",
+    "delete_weigh_ins", "delete_workout", "import_activity", "import_course",
+    "init_menstrual_cycle_setup", "move_calendar_item", "push_workout_to_device",
+    "query_garmin_graphql", "remove_gear_from_activity", "request_reload", "request_report",
+    "reschedule_workout", "schedule_training_plan", "schedule_workout",
+    "send_scheduled_workouts_to_devices", "set_activity_description",
+    "set_activity_exercise_sets", "set_activity_favorite", "set_activity_name",
+    "set_activity_type", "set_blood_pressure", "set_course_favorite", "set_daily_goal",
+    "set_gear_default", "set_gear_status", "set_primary_training_device", "set_steps_goal",
+    "unschedule_workout", "update_activity", "update_blood_pressure", "update_calendar_event",
+    "update_calendar_note", "update_course", "update_device_settings", "update_gear",
+    "update_heart_rate_zones", "update_jetlag_trip", "update_menstrual_calendar",
+    "update_menstrual_daily_log", "update_menstrual_settings", "update_power_zones",
+    "update_user_settings", "update_workout", "upload_activity", "upload_cycling_workout",
+    "upload_hiking_workout", "upload_running_workout", "upload_strength_workout",
+    "upload_swimming_workout", "upload_walking_workout", "upload_workout",
+})
+
+#: N-1 (c): the only operation each write may run under. A write that is not
+#: here fails inside ANY effect.
+EXPECTED_OP = {
+    "upload_workout": "upload", "upload_running_workout": "upload",
+    "schedule_workout": "schedule", "conditional_schedule_workout": "schedule",
+    "conditional_unschedule_workout": "unschedule",
+    "push_workout_to_device": "device_push_request",
+}
+
+#: N-1 (b): raw HTTP verbs on a garth or session object.
+_RAW_VERBS = frozenset({"post", "put", "patch", "delete", "request"})
+_RAW_HOLDERS = frozenset({"garth", "session", "sess", "_session", "client_session"})
+
+
+def _pinned_public_methods() -> set[str]:
+    from garminconnect import Garmin
+
+    return {n for n, _ in inspect.getmembers(Garmin, predicate=inspect.isfunction)
+            if not n.startswith("_")}
+
+
+def _is_read(name: str) -> bool:
+    return bool(_READ_NAME.match(name)) or name in _READ_ALLOWLIST
 
 
 def provider_write_methods() -> frozenset[str]:
-    from garminconnect import Garmin
-
     from runspector import garmin
 
-    names = {n for n, _ in inspect.getmembers(Garmin, predicate=inspect.isfunction)
-             if not n.startswith("_") and _WRITE_NAME.match(n)}
+    names = {n for n in _pinned_public_methods() if not _is_read(n)}
     return frozenset(names | set(garmin.OPTIONAL_CLIENT_CAPABILITIES))
 
 
@@ -60,6 +122,13 @@ def _is_effect_call(node: ast.AST) -> bool:
     f = node.func
     return (isinstance(f, ast.Name) and f.id == "effect") or \
         (isinstance(f, ast.Attribute) and f.attr == "effect")
+
+
+def _effect_op(node: ast.Call) -> str:
+    """The literal operation of an `effect(...)` call; "?" when it is not one."""
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    return "?"
 
 
 def _getattr_write(node: ast.AST, writes: frozenset[str]) -> str | None:
@@ -91,26 +160,65 @@ def _garmin_aliases(tree: ast.AST) -> set[str]:
     return out
 
 
+def _raw_transport(node: ast.AST) -> str | None:
+    """N-1 (b): an attribute chain through `.garth`, or a raw HTTP verb
+    called on a garth or session object."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) \
+            and node.value.attr == "garth":
+        return f"garth.{node.attr}"
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr in _RAW_VERBS:
+        holder = node.func.value
+        name = holder.attr if isinstance(holder, ast.Attribute) else \
+            holder.id if isinstance(holder, ast.Name) else None
+        if name in _RAW_HOLDERS:
+            return f"{name}.{node.func.attr}"
+    return None
+
+
 def scan_source(source: str, filename: str, writes: frozenset[str], out: Scan,
-                wrappers: frozenset[str] = frozenset()) -> None:
+                wrappers: frozenset[str] = frozenset(),
+                expected: dict[str, str] | None = None) -> None:
+    """Fail closed (N-1): a write is flagged when it is REFERENCED outside an
+    effect (called or not - `send = client.schedule_workout` counts), when it
+    runs inside an effect whose operation is not the one `EXPECTED_OP` names
+    for it, or when it has no expected operation at all; raw transports
+    (`.garth.` chains, HTTP verbs on a garth or session object) always."""
+    expected = EXPECTED_OP if expected is None else expected
     tree = ast.parse(source, filename)
     ours = _garmin_aliases(tree)
 
-    def walk(node: ast.AST, in_effect: bool, aliases: dict[str, str]) -> None:
+    def judge(node: ast.AST, op: str | None, method: str) -> None:
+        if op is None:
+            out.bypasses.append((filename, node.lineno, method))
+        elif expected.get(method) != op:
+            out.bypasses.append((filename, node.lineno,
+                                 f"{method} under effect({op!r}), expected "
+                                 f"{expected.get(method)!r}"))
+        else:
+            out.guarded.append((filename, node.lineno, method))
+
+    def walk(node: ast.AST, op: str | None, aliases: dict[str, str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # A function body runs in its own context: an enclosing `with
             # effect` does not cover a function merely defined inside it.
             local: dict[str, str] = {}
             for child in ast.iter_child_nodes(node):
-                walk(child, False, local)
+                walk(child, None, local)
             return
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            inside = in_effect or any(_is_effect_call(i.context_expr) for i in node.items)
+            inner = op
             for i in node.items:
-                walk(i, in_effect, aliases)
+                if _is_effect_call(i.context_expr):
+                    inner = _effect_op(i.context_expr)
+            for i in node.items:
+                walk(i, op, aliases)
             for stmt in node.body:
-                walk(stmt, inside, aliases)
+                walk(stmt, inner, aliases)
             return
+        raw = _raw_transport(node)
+        if raw:
+            out.bypasses.append((filename, node.lineno, raw))
         if isinstance(node, ast.Assign):
             name = _getattr_write(node.value, writes)
             if name:
@@ -119,24 +227,27 @@ def scan_source(source: str, filename: str, writes: frozenset[str], out: Scan,
                         aliases[t.id] = name
         if isinstance(node, ast.Call):
             if _is_effect_call(node):
-                op = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) \
-                    else None
-                out.effects.append((filename, node.lineno, op))
-            f, called = node.func, None
-            wrapper = (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
-                       and f.value.id in ours and f.attr in wrappers)
-            if isinstance(f, ast.Attribute) and f.attr in writes and not wrapper:
-                called = f.attr
-            elif isinstance(f, ast.Name) and f.id in aliases:
+                lit = _effect_op(node)
+                out.effects.append((filename, node.lineno, None if lit == "?" else lit))
+            f = node.func
+            called = None
+            if isinstance(f, ast.Name) and f.id in aliases:
                 called = aliases[f.id]
             elif _getattr_write(f, writes):
                 called = _getattr_write(f, writes)
             if called:
-                (out.guarded if in_effect else out.bypasses).append((filename, node.lineno, called))
+                judge(node, op, called)
+        if isinstance(node, ast.Attribute) and node.attr in writes:
+            wrapper = isinstance(node.value, ast.Name) and node.value.id in ours \
+                and node.attr in wrappers
+            if not wrapper:
+                # Any reference, called or not: an alias of the bound method
+                # is the same write (N-1 b).
+                judge(node, op, node.attr)
         for child in ast.iter_child_nodes(node):
-            walk(child, in_effect, aliases)
+            walk(child, op, aliases)
 
-    walk(tree, False, {})
+    walk(tree, None, {})
 
 
 def scan_tree(root: Path, writes: frozenset[str]) -> Scan:
@@ -152,6 +263,28 @@ def documented_operations(text: str) -> set[str]:
 
 
 # ── against the production code ─────────────────────────────────────────────
+
+def test_every_pinned_method_is_classified():
+    """N-1 (a): a public method the pinned client gains is neither a known
+    read nor a known write until someone classifies it here. (The scanner
+    already treats it as a write: fail closed.)"""
+    unclassified = sorted(n for n in _pinned_public_methods()
+                          if not _is_read(n) and n not in _KNOWN_WRITES)
+    assert unclassified == [], f"classify these pinned methods: {unclassified}"
+    assert set(_READ_ALLOWLIST) <= _pinned_public_methods() | {"resume_login"}
+    assert all(why for why in _READ_ALLOWLIST.values())
+    stale = sorted(_KNOWN_WRITES - _pinned_public_methods())
+    assert stale == [], f"no longer in the pinned client: {stale}"
+    for raw in ("connectapi", "connectwebproxy", "query_garmin_graphql", "request_report"):
+        assert raw in provider_write_methods(), raw
+
+
+def test_every_expected_operation_is_a_write_and_a_documented_effect():
+    writes = provider_write_methods()
+    assert set(EXPECTED_OP) <= writes
+    assert set(EXPECTED_OP.values()) == {"upload", "schedule", "unschedule",
+                                         "device_push_request"}
+
 
 def test_the_write_method_list_comes_from_the_pinned_client():
     writes = provider_write_methods()
@@ -195,7 +328,7 @@ def test_the_contract_document_defers_to_the_governing_sources():
 # ── the scanner bites ───────────────────────────────────────────────────────
 
 _WRITES = frozenset({"schedule_workout", "conditional_unschedule_workout", "delete_workout",
-                     "upload_workout"})
+                     "upload_workout", "connectapi"})
 
 _BYPASSES = {
     "direct": """
@@ -232,6 +365,35 @@ _BYPASSES = {
     """,
     "module-level": """
         client.delete_workout(1)
+    """,
+    # R3 re-review N-1 (d): the reviewer's four shapes, and an unmapped write.
+    "raw-connectapi": """
+        def place(client):
+            client.connectapi("/workout-service/schedule/1", method="POST", json={})
+    """,
+    "garth-post": """
+        def place(client):
+            client.garth.post("connectapi", "/workout-service/schedule/1", json={})
+    """,
+    "attribute-alias": """
+        def place(client):
+            send = client.schedule_workout
+            return send(1, "2026-01-01")
+    """,
+    "wrong-operation": """
+        def place(client):
+            with effect("device_push_request", {}):
+                client.schedule_workout(1, "2026-01-01")
+    """,
+    "unmapped-write-inside-an-effect": """
+        def place(client):
+            with effect("schedule", {}):
+                client.delete_workout(7)
+    """,
+    "session-verb": """
+        def place(client):
+            with effect("schedule", {}):
+                client.session.post("https://example.invalid/x")
     """,
     "provider-method-named-like-a-wrapper": """
         from . import garmin

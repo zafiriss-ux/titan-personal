@@ -168,6 +168,9 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
     # R1-01A review J: the days that may still hold a session of it, apart
     # from the (first five) warnings, so the card always says so.
     view["uncertain_days"] = [str(d)[:40] for d in (p.get("uncertain_days") or [])][:14]
+    # R3 re-review N-4: a change kept past its TTL names the days it concerns.
+    if p.get("kept_days"):
+        view["kept_days"] = [str(d)[:10] for d in p["kept_days"]][:14]
     # R3-02: sessions held back because the removal they depend on is not
     # confirmed off, and which removal holds each one.
     # R3 final review F-7: with the session's name and each removal's title

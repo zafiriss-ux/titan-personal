@@ -229,11 +229,13 @@ def _removals_elsewhere(store: Store, proposal_id: str, days: set[str]) -> dict[
     tried holds nothing: a day with no attempted removal is independent.
 
     Two sources, deduplicated:
-    - the proposal files: live = not undone, and an open proposal only while
-      it has not expired (`TTL_DAYS`); an entry put back by an undo
+    - the proposal files: not undone; an entry put back by an undo
       (`restored`) is not a removal; "attempted" = a step changed the entry
       (`rev` > 0), its outcome is unclear/unsettled, or the writer ledger
-      holds an `unschedule` event for it;
+      holds an `unschedule` event for it. R3 re-review N-3 (CTO decision):
+      the proposal's TTL does not matter - such an entry holds until ITS day
+      has passed (`_held_until_its_day`), and `cleanup` keeps the file until
+      then, so the hold is date-bounded and never permanent;
     - the writer ledger (F-3), whatever became of the file and its TTL: every
       apply-side cancellation whose outcome is still unresolved
       (`write_guard.cancellation_unresolved`, never a proven no-op). Its day
@@ -246,7 +248,7 @@ def _removals_elsewhere(store: Store, proposal_id: str, days: set[str]) -> dict[
     confirmed cancellations into the store (`_replay_confirmed_cancellations`)."""
     if not days:
         return {}
-    cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
+    ahead = paths.today().isoformat()
     out: dict[str, list[dict]] = {}
     seen: set[tuple[str, int | None]] = set()
 
@@ -267,11 +269,10 @@ def _removals_elsewhere(store: Store, proposal_id: str, days: set[str]) -> dict[
         d = read(f.stem, store)
         if not d or d.get("status") == "undone" or d.get("undone_at"):
             continue
-        if d.get("status") == "open" and d.get("created", "") < cutoff:
-            continue
         for r in d.get("replaces") or []:
             day = str(r.get("day") or "")
-            if day not in days or r.get("removed") is not None or r.get("restored"):
+            if day not in days or r.get("removed") is not None or r.get("restored") \
+                    or day < ahead:
                 continue
             unsettled = bool(r.get("cancel_unresolved") or r.get("unclear"))
             try:
@@ -446,16 +447,26 @@ def changes_on_calendar(store: Store, *, filed_by: str = "athlete", limit: int =
     """The athlete's changes to the week that are on the calendar now -
     something placed, or something taken off and not put back - newest first.
     The week strip shows them with their undo, so a change outlives the panel
-    it was made in (review: closed or reloaded, its undo was gone)."""
+    it was made in (review: closed or reloaded, its undo was gone).
+
+    R3 re-review N-4: also every change whose file `cleanup` keeps past the
+    TTL (`_unsettled_file`, `_held_until_its_day`), with `kept_days` naming
+    the days it still concerns - the surface that makes the kept file seen."""
     cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
     out = []
     for f in sorted(paths.proposals_dir().glob("p-*.json"), reverse=True):
         d = read(f.stem, store)
-        if not d or d.get("change") is not True or d.get("filed_by", "athlete") != filed_by \
-                or str(d.get("created") or "") < cutoff:
+        if not d or d.get("change") is not True or d.get("filed_by", "athlete") != filed_by:
+            continue
+        # R3 re-review N-4: a file `cleanup` keeps past the TTL - an unsettled
+        # cancellation or put-back, or an attempted removal whose day has not
+        # passed - stays in view, its day named, for as long as it is kept.
+        kept = _unsettled_file(store, d) or _held_until_its_day(store, d)
+        if str(d.get("created") or "") < cutoff and not kept:
             continue
         ahead = paths.today().isoformat()
-        if not any(str(x.get("day") or "") >= ahead for x in d["items"] + list(d.get("replaces") or [])):
+        if not kept and not any(str(x.get("day") or "") >= ahead
+                                for x in d["items"] + list(d.get("replaces") or [])):
             continue                     # all in the past: nothing to undo there (round 2)
         # Moved on by a later change, or its new day has had its day: its undo
         # would put the old day back beside the session (iter).
@@ -464,7 +475,11 @@ def changes_on_calendar(store: Store, *, filed_by: str = "athlete", limit: int =
             continue
         # R1-01A review J3: and while an undo is not complete - a day may
         # still hold a session of it, so the change stays in view.
-        if any(it.get("schedule_id") for it in d["items"]) or d.get("uncertain_days") or any(
+        if kept:
+            d["kept_days"] = sorted({str(x) for x in d.get("uncertain_days") or []}
+                                    | {str(r.get("day")) for r in _attempted_entries(store, d)
+                                       if r.get("day")})
+        if kept or any(it.get("schedule_id") for it in d["items"]) or d.get("uncertain_days") or any(
                 (r.get("removed") and not r.get("restored")) or r.get("unclear")
                 for r in d.get("replaces") or []):
             out.append(d)
@@ -485,15 +500,49 @@ def _cleanup_locked(store: Store | None = None) -> int:
 
     R3 final review F-3: never one that still carries an unsettled
     cancellation or put-back (`_unsettled_file`) - its file is what names the
-    entry and the day to the athlete and the operator."""
+    entry and the day to the athlete and the operator: `changes_on_calendar`
+    lists every kept file with `kept_days` (R3 re-review N-4). N-3: nor one
+    whose attempted, not-confirmed removal is on a day that has not passed
+    (`_held_until_its_day`); after that day it may go."""
     cutoff = (_now() - timedelta(days=TTL_DAYS)).isoformat(timespec="seconds")
     n = 0
     for f in paths.proposals_dir().glob("p-*.json"):
         d = paths.read_json(f)
-        if isinstance(d, dict) and d.get("created", "") < cutoff and not _unsettled_file(store, d):
+        if isinstance(d, dict) and d.get("created", "") < cutoff and not _unsettled_file(store, d) \
+                and not _held_until_its_day(store, d):
             f.unlink(missing_ok=True)
             n += 1
     return n
+
+
+def _attempted_entries(store: Store | None, d: dict) -> list[dict]:
+    """The replaces entries of `d` whose removal was attempted and is not
+    confirmed off and not put back: a step changed it (`rev` > 0), its outcome
+    is unclear/unsettled, or (with a store) the writer ledger holds an
+    `unschedule` event for it. Read-only."""
+    tried = _unschedule_attempts(store) if store is not None else set()
+    out = []
+    for r in d.get("replaces") or []:
+        if not isinstance(r, dict) or r.get("removed") is not None or r.get("restored"):
+            continue
+        try:
+            ledger = (str(d.get("id")), int(r.get("schedule_id"))) in tried
+        except (TypeError, ValueError):
+            ledger = False
+        if int(r.get("rev") or 0) > 0 or r.get("cancel_unresolved") or r.get("unclear") or ledger:
+            out.append(r)
+    return out
+
+
+def _held_until_its_day(store: Store | None, d: dict) -> bool:
+    """R3 re-review N-3 (CTO decision): a proposal not undone that still has an
+    attempted removal - refused or failed, not confirmed off - on a day that
+    has not passed. It holds same-day additions of other proposals until that
+    day, whatever its TTL, and `cleanup` keeps its file until then. Read-only."""
+    if d.get("status") == "undone" or d.get("undone_at"):
+        return False
+    ahead = paths.today().isoformat()
+    return any(str(r.get("day") or "") >= ahead for r in _attempted_entries(store, d))
 
 
 def _unsettled_file(store: Store | None, d: dict) -> bool:
