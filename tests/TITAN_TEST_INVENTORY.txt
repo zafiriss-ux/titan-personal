@@ -2470,3 +2470,8 @@ tests.test_r4_undo_unknown_placement::test_the_dependency_checker_flags_a_put_ba
 # 2026-11-14 R4 (fourth audit) remediation, re-review of 5c6bb56 (RV4-10): tests/test_r4_review_probes.py (2).
 tests.test_r4_review_probes::test_a_live_foreign_refusal_holds_the_day_and_says_it_waits
 tests.test_r4_review_probes::test_n3_a_foreign_refusal_that_cleared_is_offered_and_applies
+# 2026-11-14 R4 (fourth audit) remediation, final review of 01d1644 (RV4-13): tests/test_r4_review_probes.py (4).
+tests.test_r4_review_probes::test_a_holder_that_becomes_undoable_puts_the_session_back_in_reach
+tests.test_r4_review_probes::test_a_holder_that_can_only_put_something_back_still_counts_as_undoable
+tests.test_r4_review_probes::test_a_holder_whose_undo_refuses_on_an_unproven_removal_is_not_undoable
+tests.test_r4_review_probes::test_n4_a_hold_by_a_change_that_cannot_be_undone_is_refused_not_offered

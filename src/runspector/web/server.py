@@ -151,6 +151,8 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             # RV4-04: refused (a removal ended NOT_REMOVED) - never offered
             # as an apply; the card says "file a new change".
             "refused": plan.refused_items(p),
+            # RV4-13: other changes whose NOT_REMOVED hold no undo can end.
+            "stuck_by": [str(x)[:40] for x in (p.get("stuck_by") or [])][:8],
             "warnings": list(p.get("warnings") or [])[:5]}
     # R1-01A D1/D2/D4: what the configured Garmin adapter can really do. No
     # button is offered for an effect it is known not to support.

@@ -503,7 +503,8 @@ async function approveNative(id, action) {
 // plan.NOT_REMOVED: the removal a session depends on ended without being
 // taken off as approved. Its OWN proposal's: the session is refused for good
 // (RV4-04). ANOTHER proposal's: it waits while that change stands - until it
-// is undone or the day has passed (RV4-10); the apply stays offered.
+// is undone or the day has passed (RV4-10); the apply stays offered - only
+// while that change can be undone (RV4-13: listed in `stuck_by` = refused).
 export const NOT_REMOVED = "not removed - file a new change";
 
 export function heldLines(p) {
@@ -514,8 +515,15 @@ export function heldLines(p) {
     const by = h.by.map(b => ({ ...b, day: b.day || h.day }));
     const own = by.filter(b => b && b.state === NOT_REMOVED && b.proposal === mine);
     const foreign = by.filter(b => b && b.state === NOT_REMOVED && b.proposal !== mine);
+    // RV4-13: another change that cannot be undone holds the day until it has passed.
+    const stuckBy = Array.isArray(p && p.stuck_by) ? p.stuck_by : [];
+    const stuck = foreign.filter(b => stuckBy.includes(b.proposal));
     const text = own.length
       ? `not added - ${esc(own.map(name).join(", "))} was not taken off as approved; file a new change`
+      : stuck.length
+      ? `not added - another change could not take ${esc(stuck.map(name).join(", "))} off as approved ` +
+        `and cannot be undone; this session cannot go on ${esc(h.day || "that day")} - ` +
+        `file a new change for another day if you still want it`
       : foreign.length
       ? `waits - ${esc(foreign.map(name).join(", "))} was not taken off as approved by another change; ` +
         `it is put on only once that change is undone or the day has passed`

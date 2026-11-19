@@ -318,8 +318,31 @@ session held by ANOTHER proposal's `NOT_REMOVED` removal on its day
 waits until that change is undone or the day has passed (N-3). While that
 hold is live, the apply refuses it again and writes nothing (R4-01
 unchanged); the warning says "while that change stands", never "file a new
-change". Once the other change is undone, the apply puts it on. The held
-line is the last apply's record (`held_by`); it is not recomputed on read.
+change". Once the other change is undone, the apply puts it on.
+
+RV4-13: the session stays pending ONLY while that other change can be
+undone. "Can be undone" is `plan.can_be_undone`, built on `_undo_scope`.
+`undo` itself uses the same helper for its early refusals, so the two
+cannot drift: the change is not undone, has no unproven removal, and has
+something placed or to put back. A change that placed nothing (its undo
+answers "nothing of this proposal is on the calendar") cannot end the hold;
+it lasts until the day has passed. Then the session is refused: it is not
+pending and gets no "apply this proposal again". The card shows no apply
+and says "not added - another change could not take X off as approved and
+cannot be undone; this session cannot go on <day> - file a new change for
+another day if you still want it". The apply warning and status line say
+the same.
+
+This is re-evaluated on every reconciled read (`_refresh_foreign_undoable`
+sets `p["stuck_by"]`; the card view carries `stuck_by`), so it follows the
+holder: if that change later places something, the session is pending
+again. The hold decision at apply is unchanged (R4-01, N-3). `held_by`
+itself keeps its shape.
+
+Known limitation (RV4-14, P3): the held line (`held_by`) is the last
+apply's record and is not recomputed on read. After the other change is
+undone, the card still shows its "waits" line, with the apply offered and
+working, until the next apply.
 
 ### R4-03: ledger replay under the writer lock
 

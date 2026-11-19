@@ -18,7 +18,9 @@ whose mutants survived (RV4-03).
   reconciliation matter; the missing event itself shows nothing was sent,
   RV4-12).
 - RV4-10: only a session's OWN `NOT_REMOVED` removal refuses it for good;
-  another change's holds it while that change stands.
+  another change's holds it while that change stands - RV4-13: and only
+  while that change can be undone (`plan.can_be_undone`); otherwise it is
+  refused too (the hold lasts until the day has passed).
 
 Garmin is always a FakeGarmin-derived double; no network, no sleeps.
 """
@@ -607,6 +609,8 @@ def _offered_as_waiting(store, c, b):
     assert "NOT put on Garmin" not in text and "can no longer be made" not in text, text
     view = server._proposal_view(rc, c["id"])
     assert view["pending"] == 1 and view["refused"] == 0, view
+    # RV4-13: pending only because the holding change CAN be undone.
+    assert view["stuck_by"] == [] and "stuck_by" not in rc, view
     return rc
 
 
@@ -615,6 +619,7 @@ def test_a_live_foreign_refusal_holds_the_day_and_says_it_waits(store, today):
     an apply writes nothing - and it is told to wait, not to file a new
     change."""
     fake, day, b, c, oc = _foreign_refusal(store, today)
+    assert plan.can_be_undone(store, plan.read(b["id"], store))      # B placed its add
     assert "waits until that change is undone" in oc["error"], oc
     assert "file a new change" not in oc["error"], oc
     told = [w for w in oc["warnings"] if b["id"] in w and "NOT added beside it" in w]
@@ -645,3 +650,148 @@ def test_n3_a_foreign_refusal_that_cleared_is_offered_and_applies(store, today):
     assert sorted(_on_day(fake, day)) == sorted([777_010, wc])
     rc = plan.read(c["id"], store)
     assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 0 and rc["status"] == "applied"
+
+
+# ── RV4-13: a holder that cannot be undone refuses, never "apply again" ─────
+
+def _stuck_hold(store, today, fake):
+    """B: a change of the entry on D whose target changed - NOT_REMOVED, and
+    it placed nothing (its undo has nothing to act on). C adds on D and on
+    D+3."""
+    day, w1, sid1 = _place(store, today, fake, 2)
+    b = plan.propose_change(store, [{"schedule_id": sid1, "action": "change", "kind": "easy",
+                                     "minutes": 30}], today=today)
+    fake.data["schedule"][sid1]["workoutId"] = 777_011
+    _sync_mirror(store, fake, today)
+    owner_apply(store, fake, b["id"], today=today)
+    c = plan.propose_change(store, [{"action": "add", "day": day.isoformat(), "kind": "easy",
+                                     "minutes": 30},
+                                    {"action": "add", "day": (day + timedelta(days=3)).isoformat(),
+                                     "kind": "easy", "minutes": 30}], today=today)
+    return day, b, c
+
+
+def test_n4_a_hold_by_a_change_that_cannot_be_undone_is_refused_not_offered(store, today):
+    """The reviewer's N4: B cannot be undone, so its hold lasts until D has
+    passed. C's D session is refused: not pending, no "apply this proposal
+    again", the card offers no apply, and the athlete is told why."""
+    from runspector.web import server
+    fake = _Cancel()
+    day, b, c = _stuck_hold(store, today, fake)
+    assert not plan.can_be_undone(store, plan.read(b["id"], store))
+    fake.data["calls"] = {}
+    oc = owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 1 and _calls(fake, "schedule") == 1, oc   # D+3 only
+    assert sorted(_on_day(fake, day)) == [777_011]
+    assert "cannot be undone" in oc["error"] and "file a new change" in oc["error"], oc
+    told = [w for w in oc["warnings"] if b["id"] in w and "NOT added beside it" in w]
+    assert told and all("cannot be undone" in w and "cannot go on" in w and
+                        "waits until" not in w for w in told), oc
+    rc = plan.read(c["id"], store)
+    assert rc["stuck_by"] == [b["id"]]
+    assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 1
+    text = plan.describe_result(rc)
+    assert "apply this proposal again" not in text and "file a new change" in text, text
+    view = server._proposal_view(rc, c["id"])
+    assert view["pending"] == 0 and view["refused"] == 1, view
+    assert view["stuck_by"] == [b["id"]], view
+    # Prohibited follow-ons: B's undo frees nothing; another apply writes nothing.
+    ub = owner_undo(store, fake, b["id"], today=today)
+    assert "nothing of this proposal is on the calendar" in ub["error"], ub
+    fake.data["calls"] = {}
+    owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 0 and _calls(fake, "schedule") == 0
+    assert sorted(_on_day(fake, day)) == [777_011]
+
+
+def test_a_holder_that_becomes_undoable_puts_the_session_back_in_reach(store, today):
+    """`stuck_by` is computed again on every reconciled read (the predicate undo
+    uses): B first placed nothing (its add's scheduling was refused, nothing
+    sent) - C's D session is refused; B's re-apply then places its add, B
+    can be undone, and C's session is pending again (N3 shows the apply
+    once B is undone)."""
+    fake = _RefuseSchedule()
+    day, w1, sid1 = _place(store, today, fake, 2)
+    b = plan.propose_change(store, [{"schedule_id": sid1, "action": "change", "kind": "easy",
+                                     "minutes": 30},
+                                    {"action": "add", "day": (day + timedelta(days=2)).isoformat(),
+                                     "kind": "easy", "minutes": 30}], today=today)
+    fake.data["schedule"][sid1]["workoutId"] = 777_012
+    _sync_mirror(store, fake, today)
+    fake.data["refuse_schedule"] = True
+    owner_apply(store, fake, b["id"], today=today)
+    assert not plan.can_be_undone(store, plan.read(b["id"], store))
+    c = plan.propose_change(store, [{"action": "add", "day": day.isoformat(), "kind": "easy",
+                                     "minutes": 30}], today=today)
+    owner_apply(store, fake, c["id"], today=today)
+    rc = plan.read(c["id"], store)
+    assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 1
+    owner_apply(store, fake, b["id"], today=today)                    # B's add goes on
+    assert plan.can_be_undone(store, plan.read(b["id"], store))
+    rc = plan.read(c["id"], store)
+    assert plan.pending_of(rc) == 1 and plan.refused_items(rc) == 0
+    assert "stuck_by" not in rc
+    # While B stands the apply still writes nothing (R4-01, N-3 unchanged).
+    fake.data["calls"] = {}
+    owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "upload") == 0 and _calls(fake, "schedule") == 0
+    assert _on_day(fake, day) == [777_012]
+
+
+def _holder_with_a_second_removal(store, today, fake, *, third=False):
+    """B changes the entry on D (its target changed: NOT_REMOVED, nothing
+    placed) AND takes another entry off D+1 (confirmed, established). B's
+    undo has that one to put back (`third`: and one more off D+2). C adds
+    on D."""
+    day, w1, sid1 = _place(store, today, fake, 2)
+    nxt, w2, sid2 = _place(store, today, fake, 3)
+    changes = [{"schedule_id": sid1, "action": "change", "kind": "easy", "minutes": 30},
+               {"schedule_id": sid2, "action": "remove"}]
+    if third:
+        sid3 = _place(store, today, fake, 5)[2]
+        changes.append({"schedule_id": sid3, "action": "remove"})
+    b = plan.propose_change(store, changes, today=today)
+    fake.data["schedule"][sid1]["workoutId"] = 777_013
+    _sync_mirror(store, fake, today)
+    owner_apply(store, fake, b["id"], today=today)
+    assert _on_day(fake, nxt) == []
+    c = plan.propose_change(store, [{"action": "add", "day": day.isoformat(), "kind": "easy",
+                                     "minutes": 30}], today=today)
+    owner_apply(store, fake, c["id"], today=today)
+    return day, nxt, w2, b, c
+
+
+def test_a_holder_that_can_only_put_something_back_still_counts_as_undoable(store, today):
+    """RV4-13 with `undo`'s own predicate: B placed nothing but has an
+    established removal to put back, so its undo works and ends the hold.
+    C's session is pending (waits); after B's undo, C's apply puts it on."""
+    fake = _Cancel()
+    day, nxt, w2, b, c = _holder_with_a_second_removal(store, today, fake)
+    assert plan.can_be_undone(store, plan.read(b["id"], store))
+    rc = plan.read(c["id"], store)
+    assert plan.pending_of(rc) == 1 and plan.refused_items(rc) == 0 and "stuck_by" not in rc
+    ub = owner_undo(store, fake, b["id"], today=today)
+    assert ub.get("status") == "undone" and _on_day(fake, nxt) == [w2], ub
+    fake.data["calls"] = {}
+    oc = owner_apply(store, fake, c["id"], today=today)
+    assert _calls(fake, "schedule") == 1 and not oc.get("error"), oc
+    assert sorted(_on_day(fake, day)) == sorted([777_013, oc["items"][0]["workout_id"]])
+
+
+def test_a_holder_whose_undo_refuses_on_an_unproven_removal_is_not_undoable(store, today):
+    """RV4-13, contract level (the contradicting scheduling is written into
+    the ledger directly): B's second removal is no longer established, so
+    B's undo refuses before any write - although it has another
+    established removal (D+5) to put back - so it cannot end the hold, and
+    C's session is refused, never offered."""
+    fake = _Cancel()
+    day, nxt, w2, b, c = _holder_with_a_second_removal(store, today, fake, third=True)
+    _insert_event(store, "p-20260101-000000-0000", "undo", "schedule", "unknown",
+                  {"workout_id": int(w2), "day": nxt.isoformat()})
+    assert not plan.can_be_undone(store, plan.read(b["id"], store))
+    ub = owner_undo(store, fake, b["id"], today=today)
+    assert ub["error"].startswith("undo refused, nothing was changed"), ub
+    rc = plan.read(c["id"], store)
+    assert rc["stuck_by"] == [b["id"]]
+    assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 1
+    assert "apply this proposal again" not in plan.describe_result(rc)

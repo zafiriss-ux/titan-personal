@@ -32,6 +32,7 @@ Three rules, each of them learned from something that went wrong:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
@@ -280,8 +281,12 @@ def _removals_elsewhere(store: Store, proposal_id: str, days: set[str]) -> dict[
                                 later=later)
             if state is None:
                 continue                 # established, put back, or never tried
-            add(day, {"proposal": d["id"], "schedule_id": r.get("schedule_id"),
-                      "title": r.get("title"), "day_source": "proposal", "state": state})
+            entry = {"proposal": d["id"], "schedule_id": r.get("schedule_id"),
+                     "title": r.get("title"), "day_source": "proposal", "state": state}
+            if state == NOT_REMOVED:
+                # RV4-13: its hold ends early only by an undo of that change.
+                entry["undoable"] = can_be_undone(store, d)
+            add(day, entry)
     for e in _unsettled_removals(store):
         if e["proposal"] == proposal_id:
             continue
@@ -691,6 +696,7 @@ def _reconcile(store: Store, p: dict) -> dict:
             it["schedule_id"] = scheduled[it["workout_id"]]
     if p.get("id"):
         _replay_confirmed_cancellations(store, p)
+        _refresh_foreign_undoable(store, p)
     if p.get("undone_at"):
         # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
         # or entries say afterwards makes the proposal executable again.
@@ -734,6 +740,49 @@ def _reconcile(store: Store, p: dict) -> dict:
         # day is `pending_of`, and the card reads both.
         p["status"] = "applied"
     return p
+
+
+#: RV4-13: set while `_refresh_foreign_undoable` reads another proposal, so
+#: that read does not refresh in turn (two changes can hold each other).
+_REFRESHING = contextvars.ContextVar("plan_refreshing_undoable", default=False)
+
+
+def _refresh_foreign_undoable(store: Store, p: dict) -> None:
+    """RV4-13: a session held by ANOTHER proposal's `NOT_REMOVED` removal is
+    pending only while that change can be undone (`can_be_undone`, the
+    predicate `undo` itself uses). `p["stuck_by"]` names the holders whose
+    hold an undo cannot end - it then lasts until the day has passed, so the
+    session is refused (`_refused`). Re-evaluated on every reconciled read,
+    so the card and `describe_result` follow the holder's current state (it
+    may have placed something since, or been undone). The hold decision
+    itself is the apply's, unchanged."""
+    if _REFRESHING.get():
+        return
+    token = _REFRESHING.set(True)
+    try:
+        stuck: set[str] = set()
+        for it in p.get("items") or []:
+            for h in (it.get("held_by") or []) if isinstance(it, dict) else []:
+                if not isinstance(h, dict) or h.get("state") != NOT_REMOVED \
+                        or h.get("proposal") == p["id"]:
+                    continue
+                pid = str(h.get("proposal"))
+                try:
+                    other = read(pid, store)
+                except ValueError:
+                    other = None
+                # Undone, or its file gone (kept until its day has passed,
+                # N-3): that change holds the day no more - not stuck.
+                if other is None or other.get("status") == "undone" or other.get("undone_at"):
+                    continue
+                if not can_be_undone(store, other):
+                    stuck.add(pid)
+        if stuck:
+            p["stuck_by"] = sorted(stuck)
+        else:
+            p.pop("stuck_by", None)
+    finally:
+        _REFRESHING.reset(token)
 
 
 def _ledger_rows(store: Store, where: str, args: tuple = ()) -> list:
@@ -2135,6 +2184,9 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
         # Another proposal's holds the day while that change stands (until it
         # is undone or the day has passed, N-3) - refused now, not for good.
         own_refused = any(state_of[id(r)] == NOT_REMOVED for r in rel)
+        # RV4-13: and only while that change CAN be undone; if it cannot, the
+        # hold lasts until the day has passed - this session cannot go on it.
+        stuck = [o for o in other if o["state"] == NOT_REMOVED and o.get("undoable") is False]
         # Visible in the proposal's execution state: which removal holds it.
         it["held_by"] = ([{"proposal": proposal_id, "schedule_id": r.get("schedule_id"),
                            "day": r.get("day"), "state": state_of[id(r)]} for r in rel]
@@ -2154,6 +2206,10 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
                " was not taken off by this app (the calendar no longer held what was approved, "
                "or it was skipped) - this session is NOT added beside it; the change can no "
                "longer be made as approved - file a new change" if own_refused else
+               " was not taken off as approved by that change, and that change cannot be "
+               "undone - this session is NOT added beside it and cannot go on "
+               f"{it['day']} - file a new change for another day if you still want it"
+               if stuck else
                " was not taken off as approved by that change - this session is NOT added "
                "beside it while that change stands (until it is undone or its day has passed)"
                if refused else
@@ -2165,6 +2221,10 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
             failed_first = ("not complete: a session that replaces an entry was not put on "
                             "Garmin because that entry was not taken off as approved - file a "
                             "new change")
+        elif stuck and not failed_first:
+            failed_first = ("not complete: a session is not put on Garmin - another change's "
+                            "removal on its day was not taken off as approved and that change "
+                            "cannot be undone - file a new change for another day")
         elif refused and not failed_first:
             failed_first = ("not complete: a session is not put on Garmin while another "
                             "change's removal on its day was not taken off as approved - it "
@@ -2328,6 +2388,42 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     warnings.extend(f"MISMATCH on Garmin, {day} \"{spec.name}\": {x}" for x in problems)
 
 
+def _undo_scope(store: Store, p: dict, anchor: date) -> tuple[list[dict], list[dict], list[dict]]:
+    """What an undo of the (reconciled) proposal `p` acts on, read-only:
+    `(placed, unproven, to_restore)` - the sessions it placed, the removals
+    the file calls done but the ledger does not establish (they refuse the
+    whole undo), and the removed entries it would put back.
+
+    R4-01: only an ESTABLISHED removal is put back (`_removal_established`).
+    One the file calls removed but the ledger does not confirm - or that a
+    later scheduling of its workout may have undone - is neither put back
+    nor ignored: the whole undo is refused before any write. Shared by
+    `undo` and `can_be_undone` (RV4-13), so the two cannot drift."""
+    pid = p["id"]
+    placed = [it for it in p["items"] if it.get("schedule_id")]
+    later = _last_schedule_of_workout(store)
+    taken = [r for r in p.get("replaces", []) if r.get("removed") is True
+             and not r.get("restored") and r.get("workout_id")]
+    unproven = [r for r in taken if str(r.get("day") or "") >= anchor.isoformat()
+                and not _removal_established(store, pid, r, later)]
+    to_restore = [r for r in taken if _removal_established(store, pid, r, later)
+                  or str(r.get("day") or "") < anchor.isoformat()]
+    return placed, unproven, to_restore
+
+
+def can_be_undone(store: Store, p: dict, anchor: date | None = None) -> bool:
+    """RV4-13: whether an undo of `p` gets past its OWN early refusals - not
+    undone already, no unproven removal, something placed or to put back
+    (`undo`'s "nothing of this proposal is on the calendar"). The later
+    preflights (adapter capability, today's decision, other proposals'
+    placements) may still refuse a particular undo. Read-only on `p`, which
+    must be a reconciled read."""
+    if p.get("status") == "undone" or p.get("undone_at"):
+        return False
+    placed, unproven, to_restore = _undo_scope(store, p, anchor or paths.today())
+    return not unproven and bool(placed or to_restore)
+
+
 @_write_guard.controlled('undo')
 def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -> dict:
     """Take an applied proposal back off the calendar.
@@ -2349,16 +2445,7 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     _reconcile(store, p)
     if p.get("status") == "undone":
         return {**p, "error": UNDONE_WORDS.format(when=p.get("undone_at"))}
-    placed = [it for it in p["items"] if it.get("schedule_id")]
-    # R4-01: only an ESTABLISHED removal is put back (`_removal_established`).
-    # One the file calls removed but the ledger does not confirm - or that a
-    # later scheduling of its workout may have undone - is neither put back
-    # nor ignored: the whole undo is refused before any write.
-    later = _last_schedule_of_workout(store)
-    taken = [r for r in p.get("replaces", []) if r.get("removed") is True
-             and not r.get("restored") and r.get("workout_id")]
-    unproven = [r for r in taken if str(r.get("day") or "") >= anchor.isoformat()
-                and not _removal_established(store, proposal_id, r, later)]
+    placed, unproven, to_restore = _undo_scope(store, p, anchor)
     if unproven:
         return {**p, "error": ("undo refused, nothing was changed: that "
                                + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}"
@@ -2366,8 +2453,6 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
                                + " came off is not established by a confirmed cancellation "
                                  "(or it may be back on the calendar) - nothing is put back. "
                                  "Check Garmin Connect")}
-    to_restore = [r for r in taken if _removal_established(store, proposal_id, r, later)
-                  or str(r.get("day") or "") < anchor.isoformat()]
     # R1-01A audit P1-01: a session whose upload or scheduling answer was lost
     # may be on the calendar. It is not taken off here (no read-then-delete,
     # no retry), its claim is kept, and the undo is not complete while it
@@ -2950,18 +3035,21 @@ def pending_of(p: dict, today: date | None = None) -> int:
                and not it.get("upload_unknown") and not it.get("schedule_unknown")
                and not it.get("taken_off_by")
                and not _held_by_unclear_restore(p, idx)
-               and not _refused(it, p.get("id"))
+               and not _refused(it, p.get("id"), p.get("stuck_by") or ())
                and str(it.get("day") or anchor) >= anchor)
 
 
-def _refused(it: dict, proposal_id: str | None) -> bool:
+def _refused(it: dict, proposal_id: str | None, stuck_by=()) -> bool:
     """RV4-04/RV4-10: the latest apply refused this session for good - a
     removal of ITS OWN proposal it depends on ended `NOT_REMOVED`
     (`held_by`). Another proposal's `NOT_REMOVED` removal on its day (Option
     A) only holds it while that change stands - the session stays pending,
-    and the apply refuses it again while the hold is live."""
+    and the apply refuses it again while the hold is live - unless that
+    change cannot be undone (`stuck_by`, RV4-13): its hold then lasts until
+    the day has passed, so the session is refused too."""
     return not _is_placed(it) and proposal_id is not None and any(
-        isinstance(h, dict) and h.get("state") == NOT_REMOVED and h.get("proposal") == proposal_id
+        isinstance(h, dict) and h.get("state") == NOT_REMOVED
+        and (h.get("proposal") == proposal_id or h.get("proposal") in stuck_by)
         for h in it.get("held_by") or [])
 
 
@@ -2970,7 +3058,7 @@ def refused_items(p: dict) -> int:
     - for the card and `describe_result`: "file a new change", never "apply
     again"."""
     return sum(1 for it in p.get("items") or []
-               if isinstance(it, dict) and _refused(it, p.get("id")))
+               if isinstance(it, dict) and _refused(it, p.get("id"), p.get("stuck_by") or ()))
 
 
 def _held_by_unclear_restore(p: dict, idx: int) -> bool:
@@ -3128,9 +3216,11 @@ def describe_result(p: dict) -> str:
     refused = refused_items(p)
     if refused:
         # RV4-04: refused, not pending - applying again would refuse it again.
-        lines.append(f"NOT put on Garmin: {refused} session(s) - the entry each one replaces was "
-                     f"not taken off as approved; the change can no longer be made as approved "
-                     f"- file a new change.")
+        # RV4-13: its own replaced entry, or another change's that cannot be
+        # undone - either way that day cannot have it as approved.
+        lines.append(f"NOT put on Garmin: {refused} session(s) - a calendar entry each one "
+                     f"depends on was not taken off as approved, and no undo can free its day; "
+                     f"the change can no longer be made as approved - file a new change.")
     lines.extend(f"  ! {w}" for w in warnings)
     applied = [it for it in p.get("items", []) if it.get("workout_id")]
     if applied and not warnings and all(it.get("verified") for it in applied):

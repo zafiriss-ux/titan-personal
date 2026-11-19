@@ -540,3 +540,24 @@ Results:
   RV4-04 web test now names the card's own proposal in `held` (an own
   refusal, as it meant); its assertions are unchanged.
 - RV4-11, RV4-12: documentation only (see WRITER_CONTRACTS, R4-02).
+
+## Final review of 01d1644 (2026-11-19): RV4-13
+
+- RV4-13: a session held by another change's `NOT_REMOVED` removal stays
+  pending only while that change can be undone (`plan.can_be_undone`, the
+  predicate factored out of `undo`'s early refusals as `_undo_scope`). If it
+  cannot be undone (it placed nothing), the hold lasts until the day has
+  passed, so the session is refused: no apply, no "apply this proposal
+  again", and the athlete is told to file a new change for another day.
+  This is recomputed on every reconciled read (`stuck_by`). The apply's
+  hold decision is unchanged.
+- RV4-14 (P3, documented, not changed): the held line is the last apply's
+  record and is not recomputed on read.
+- Existing expectations changed: none. `held_by` and the card's `held`
+  view keep their shape; the new state is the separate `stuck_by`.
+- Mutation (builder copy of `mutate_rv4.py`, scratch copies): m1-m8 cover
+  the new predicate use (`_refused` ignoring `stuck_by`, `can_be_undone`
+  always True / ignoring put-backs / ignoring unproven removals, no
+  refresh on read, an undone holder counted stuck, the apply wording and
+  the status line). All are killed; n1, n2 and n5 were re-run and are
+  killed.

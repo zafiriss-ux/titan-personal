@@ -733,3 +733,26 @@ test("renderProposal: ANOTHER change's NOT_REMOVED removal holds, never refuses 
   const own = flat(heldLines({ id: "p-20260612-080000-0b0b", held }));
   assert.match(own, /not added - Easy run 40 min \(2026-06-12\) was not taken off as approved; file a new change/);
 });
+
+test("renderProposal: a hold by a change that cannot be undone is refused, not offered (RV4-13)", async () => {
+  const { renderProposal, NOT_REMOVED } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const held = [{ day: "2026-06-12", name: "Easy run 30 min",
+                  by: [{ proposal: "p-20260612-080000-0b0c", schedule_id: 500001, state: NOT_REMOVED,
+                         title: "Easy run 40 min", day: "2026-06-12" }] }];
+  // The server counts it refused (pending 0) and names the holder in stuck_by.
+  const html = flat(renderProposal({ id: "p-20260612-090000-ab16", day: "2026-06-12", days: 2,
+    status: "applied", change: true, filed_by: "athlete", notes: [], pending: 0, retry_off: 0,
+    refused: 1, stuck_by: ["p-20260612-080000-0b0c"], taken_off: 0, workouts: [900003],
+    preview: "…", held }));
+  assert.doesNotMatch(html, /data-apply=|waits/);
+  assert.match(html, /Not made as approved - file a new change/);
+  assert.match(html, /not added - another change could not take Easy run 40 min \(2026-06-12\) off as approved and cannot be undone; this session cannot go on 2026-06-12 - file a new change for another day if you still want it/);
+  // The same hold while the holder can still be undone: waits, apply offered.
+  const waits = flat(renderProposal({ id: "p-20260612-090000-ab16", day: "2026-06-12", days: 1,
+    status: "open", change: true, filed_by: "athlete", notes: [], pending: 1, refused: 0,
+    stuck_by: [], workouts: [], preview: "…", held }));
+  assert.match(waits, /data-apply=/);
+  assert.match(waits, /waits - Easy run 40 min/);
+  assert.doesNotMatch(waits, /cannot be undone/);
+});
