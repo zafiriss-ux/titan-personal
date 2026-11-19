@@ -462,6 +462,54 @@ only: production code has none of these shapes.
 - `_created_nothing` treats some exception classes and 4xx statuses as proof
   that nothing was sent, with no real-library contract basis.
 
+## Audit of be07cfd (fourth independent audit, 2026-11-14): R4-01, R4-02, R4-03
+
+"R4-0n" name findings of the fourth audit round, not a milestone. The
+auditor's own reproduction files were not available. Reconstructed
+reproductions on `be07cfd`: 3 failed, 2 passing controls
+(`/mnt/project-files/r1/evidence/repro-r4-before-be07cfd.txt`). They are kept
+byte-identical in the tree as `tests/reproduce_dependencies.py` and
+`tests/reproduce_replay_race.py` (not collected by the default pattern;
+re-exported as `test_repro_*`), and all 5 pass on the fix.
+
+| Id | Severity | Invariant | Root cause on be07cfd | Fix | Regression tests | Disposition |
+|---|---|---|---|---|---|---|
+| R4-01 | HIGH | A dependent replacement proceeds only when its specific removal is positively established. | The dependency guard selected removals with `removed is None`; `removed=False` (target changed or gone, skipped) fell outside it, so the replacement went on beside the changed entry. Other gates had the same negative-state filter. | `4bd9b90`: one helper `plan._removal_established` (removed is True, not restored or put back, a confirmed apply-side `unschedule` by this proposal for the exact schedule id and workout id, no later confirmed or unknown `schedule` of that workout), used by every gate through `_hold_state`. A dependent of a not-removed entry is refused ("file a new change"), never placed. `5c6bb56`, `01d1644`, `8b550d2`: refused sessions are not pending; only an own refusal is final; a foreign one is final only while its holder cannot be undone. | `test_r4_positive_prerequisites`, `test_r4_review_probes`, `test_repro_*` | FIXED (pending hosted CI) |
+| R4-02 | HIGH | A relevant unknown placement must not permit an undo that a confirmed one would block. | `_placed_after_removal` counted only confirmed placements with a receipt id. A lost answer, a missing receipt or a crash after send left no schedule id, so undo restored the old session beside it and closed `undone`. | `4bd9b90`: counts confirmed, unknown and in-flight placements by other proposals on the day after the removal; only a confirmed cancellation of that exact receipt supersedes one. `5c6bb56`: a swept claim takes its day from the ledger (no global hold). | `test_r4_undo_unknown_placement`, `test_r4_review_probes`, `test_repro_*` | FIXED (pending hosted CI) |
+| R4-03 | HIGH | Stale recovery must not clear a newer association or release a newer claim. | Read-triggered ledger replay decided outside the writer lock, then cleared the schedule association and deleted the claim unconditionally. | `4bd9b90`: `_replay_plan` is a pure decision; replay takes the writer lock non-blocking, re-decides inside it and acts only on that decision (skips when busy); `release_schedule_claim(only_done_for=...)` is a compare-and-delete. | `test_r4_replay_consistency`, `test_r4_process_safety`, `test_repro_*` | FIXED (pending hosted CI) |
+
+The decision point is inside the writer lock (the linearization point for
+local state). There is no single transaction across SQLite, the proposal
+files and Garmin; ordering across them is by the writer ledger (unknown
+first, confirmed only on the operation's contract).
+
+Adapted R4-03 hooks: the original hook paused the reader after its
+pre-check. Under the fix that pause is before the lock, so the reader
+re-reads and does not replay; the original test passes but no longer reaches
+the stale window. The adapted tests pause after the whole decision, inside
+the lock (the writer then legitimately blocks until the reader is done; not a
+deadlock: the lock is re-entrant per holder and no path holds a SQLite
+transaction while waiting for it), with the writer inside the lock (the
+reader's replay skips), and with many readers; plus separate processes on the
+real flock and SQLite file, and fresh-process restarts after `os._exit(137)`
+at each persistence step.
+
+### Existing expectations changed (each previously asserted the R4-01 defect)
+
+- `test_cancellation_contract::test_an_entry_gone_without_any_cancellation_sent_is_not_this_apps_removal`
+  (R1-01A R4-01): asserted that the replacement was placed and the undo closed
+  `undone`; now the replacement is refused (not removed as approved).
+- `test_tools::test_a_swap_is_checked_again_at_apply_time_not_only_when_proposed`
+  (R1-01A R4-01): asserted that the easy session was still written beside the
+  changed entry; now it is not, and the athlete is told to file a new change.
+
+### Internal review
+
+Fresh contract-adversarial reviewer (not an author), four rounds:
+`4bd9b90` REQUEST CHANGES (RV4-01 P1, RV4-02..04 P2, P3 notes), `5c6bb56`
+REQUEST CHANGES (RV4-10 P2), `01d1644` REQUEST CHANGES (RV4-13 P2),
+`8b550d2` APPROVE FOR PUSH (RV4-15..17 P3). Details per round below.
+
 ## Review of 4bd9b90 (R4 candidate, 2026-11-14): RV4-01 .. RV4-07
 
 Tests: `tests/test_r4_review_probes.py` (the reviewer's probes, with
@@ -561,3 +609,17 @@ Results:
   refresh on read, an undone holder counted stuck, the apply wording and
   the status line). All are killed; n1, n2 and n5 were re-run and are
   killed.
+
+## Final review of 8b550d2 (2026-11-19): APPROVE FOR PUSH, RV4-15 .. RV4-17
+
+- The `_undo_scope` refactor is equivalent: same checks in the same order;
+  the put-back list is computed earlier under the same lock (a pure read).
+- `stuck_by` is advisory only; the apply's hold decision never reads it.
+  It is saved only by `_finish` and undo's final save, under the writer lock.
+- RV4-15 (P3): a test for two changes that hold each other
+  (`test_r4_review_probes::test_two_changes_that_hold_each_other_are_both_refused_and_the_read_terminates`);
+  it kills the reviewer's mutant s4 (recursion guard removed).
+- RV4-16 (P3): residual later undo refusals documented in WRITER_CONTRACTS.
+- RV4-17 (P3): documented, not changed (see WRITER_CONTRACTS).
+- No source change after `8b550d2`; the commit after it adds this test,
+  documentation and two `R1-01A R4-01` markers only.

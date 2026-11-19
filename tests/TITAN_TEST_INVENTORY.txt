@@ -2475,3 +2475,5 @@ tests.test_r4_review_probes::test_a_holder_that_becomes_undoable_puts_the_sessio
 tests.test_r4_review_probes::test_a_holder_that_can_only_put_something_back_still_counts_as_undoable
 tests.test_r4_review_probes::test_a_holder_whose_undo_refuses_on_an_unproven_removal_is_not_undoable
 tests.test_r4_review_probes::test_n4_a_hold_by_a_change_that_cannot_be_undone_is_refused_not_offered
+# 2026-11-19 R4 (fourth audit) remediation, final review of 8b550d2 (RV4-15): tests/test_r4_review_probes.py (1).
+tests.test_r4_review_probes::test_two_changes_that_hold_each_other_are_both_refused_and_the_read_terminates

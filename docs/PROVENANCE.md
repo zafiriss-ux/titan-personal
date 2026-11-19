@@ -146,6 +146,33 @@ These commits change the policy digest again.
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 
+## Fourth audit remediation, be07cfd (2026-11-14/19)
+
+- `4bd9b90` R4-01, R4-02, R4-03 (`src/runspector/plan.py`, `store.py`,
+  `write_guard.py`, `docs/WRITER_CONTRACTS.md`, `tests/dependency_check.py`;
+  two changed expectations in `tests/test_cancellation_contract.py` and
+  `tests/test_tools.py`; reconstructed reproductions kept byte-identical as
+  `tests/reproduce_dependencies.py`, `tests/reproduce_replay_race.py`; new
+  `tests/test_r4_positive_prerequisites.py`,
+  `tests/test_r4_undo_unknown_placement.py`,
+  `tests/test_r4_replay_consistency.py`, `tests/test_r4_process_safety.py`).
+- `5c6bb56` internal review round 1, RV4-01..RV4-07 (`plan.py`,
+  `web/server.py`, `web/static/cards.js`, `web-tests/cards.test.mjs`,
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_review_probes.py`;
+  `tests/test_r4_process_safety.py`; register; inventory).
+- `01d1644` round 2, RV4-10..RV4-12 (`plan.py`, `cards.js`,
+  `web-tests/cards.test.mjs`, `tests/test_r4_review_probes.py`, docs,
+  register, inventory).
+- `8b550d2` round 3, RV4-13 (`plan.py`, `web/server.py`, `cards.js`,
+  `web-tests/cards.test.mjs`, `tests/test_r4_review_probes.py`, docs,
+  register, inventory).
+- The commit adding this list: round 4 (APPROVE FOR PUSH) P3 items RV4-15
+  (test), RV4-16 and RV4-17 (documentation); `R1-01A R4-01` markers; the
+  register section for be07cfd; inventory. No `src/` change.
+
+Every commit above that changes `src/` changes the policy digest; approvals
+sealed before them cannot execute.
+
 ## Legacy TITAN feature matrix
 
 `docs/LEGACY_TITAN_FEATURE_RETENTION_MATRIX.md` is a documentation deliverable

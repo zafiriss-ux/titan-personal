@@ -344,6 +344,28 @@ apply's record and is not recomputed on read. After the other change is
 undone, the card still shows its "waits" line, with the apply offered and
 working, until the next apply.
 
+Residual (RV4-16, P3): `can_be_undone` covers `undo`'s early refusals only
+(already undone, an unproven removal, nothing placed or to put back). A
+later check can still refuse that particular undo: today's decision or
+check-in (temporary), another change's placement on the day (lifted by
+undoing that change), or changed content (stated in the refusal). The
+adapter-capability refusal cannot arise here, because a removal the adapter
+cannot cancel is refused when the change is proposed. In each case the
+undo writes nothing and says why, so "waits until that change is undone"
+stays conditional, not empty.
+
+Note (RV4-17, P3): `_removals_elsewhere` evaluates `can_be_undone` against
+`paths.today()`, the same date source the function already uses for its
+day window. In production this is the apply's date; a test that passes a
+different `today` to apply could see the two differ. Not changed: threading
+the apply's date through `_removals_elsewhere` is a signature change with no
+production effect.
+
+Two changes can hold each other (each placed nothing; each one's add is on
+the other's not-removed day). Both sessions are then refused, and the read
+terminates: `_refresh_foreign_undoable` does not recurse into a nested
+refresh (RV4-15 test).
+
 ### R4-03: ledger replay under the writer lock
 
 `plan._replay_confirmed_cancellations` runs from `plan.read` (`_reconcile`),

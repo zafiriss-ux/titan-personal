@@ -795,3 +795,46 @@ def test_a_holder_whose_undo_refuses_on_an_unproven_removal_is_not_undoable(stor
     assert rc["stuck_by"] == [b["id"]]
     assert plan.pending_of(rc) == 0 and plan.refused_items(rc) == 1
     assert "apply this proposal again" not in plan.describe_result(rc)
+
+
+# RV4-15 (final review of 8b550d2, P3): two changes that hold each other.
+# Adopted from the reviewer's probe `test_f2_true_mutual_hold`. Neither change
+# placed anything, so neither can be undone: each session is refused, and the
+# read terminates (the recursion guard in `_refresh_foreign_undoable`; with the
+# guard removed this raises RecursionError).
+def _change_plus_add(store, today, sid, add_day):
+    return plan.propose_change(store, [{"schedule_id": sid, "action": "change", "kind": "easy",
+                                        "minutes": 30},
+                                       {"action": "add", "day": add_day.isoformat(), "kind": "easy",
+                                        "minutes": 25}], today=today)
+
+
+def test_two_changes_that_hold_each_other_are_both_refused_and_the_read_terminates(
+        store, today, monkeypatch):
+    fake = _Cancel()
+    d1, _w1, s1 = _place(store, today, fake, 2)
+    d2, _w2, s2 = _place(store, today, fake, 3)
+    a = _change_plus_add(store, today, s1, d2)
+    b = _change_plus_add(store, today, s2, d1)
+    fake.data["schedule"][s1]["workoutId"] = 777_201
+    fake.data["schedule"][s2]["workoutId"] = 777_202
+    _sync_mirror(store, fake, today)
+    real = garmin.upload_workout
+
+    def refuse(*_a, **_k):
+        raise ConnectionRefusedError("refused")
+    monkeypatch.setattr(garmin, "upload_workout", refuse)
+    owner_apply(store, fake, a["id"], today=today)
+    monkeypatch.setattr(garmin, "upload_workout", real)
+    owner_apply(store, fake, b["id"], today=today)
+    owner_apply(store, fake, a["id"], today=today)
+    ra, rb = plan.read(a["id"], store), plan.read(b["id"], store)
+    ha = [h["proposal"] for it in ra["items"] for h in it.get("held_by") or []]
+    hb = [h["proposal"] for it in rb["items"] for h in it.get("held_by") or []]
+    assert b["id"] in ha and a["id"] in hb
+    assert ra.get("stuck_by") == [b["id"]] and rb.get("stuck_by") == [a["id"]]
+    assert not plan.can_be_undone(store, ra) and not plan.can_be_undone(store, rb)
+    assert plan.pending_of(ra) == 0 and plan.pending_of(rb) == 0
+    # Each change: its own not-removed `change` item and its held add.
+    assert plan.refused_items(ra) == 2 and plan.refused_items(rb) == 2
+    assert _on_day(fake, d1) and _on_day(fake, d2)

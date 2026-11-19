@@ -947,7 +947,7 @@ def test_a_swap_is_checked_again_at_apply_time_not_only_when_proposed(store, tod
     # said "Removed from the calendar" right above it.
     assert "Removed from the calendar" not in out
     assert 777 in fake.data["schedule"], "the athlete's entry is still there"
-    # R4-01 (Owner directive, 4th audit): the swap can no longer be made as
+    # R1-01A R4-01 (Owner directive, 4th audit): the swap can no longer be made as
     # approved, so its replacement is NOT written beside the changed entry
     # (it used to be - the defect R4-01 names); the athlete is told to file
     # a new change.

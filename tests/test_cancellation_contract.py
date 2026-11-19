@@ -554,7 +554,7 @@ def test_an_entry_gone_without_any_cancellation_sent_is_not_this_apps_removal(st
     out = owner_apply(store, fake, pid, today=today)
     r = plan.read(pid, store)["replaces"][0]
     assert r["removed"] is False and not r.get("unclear"), (r, out.get("warnings"))
-    # R4-01 (Owner directive, positive evidence): gone WITHOUT this app's
+    # R1-01A R4-01 (Owner directive, positive evidence): gone WITHOUT this app's
     # confirmed cancellation is not the approved replacement - the session is
     # refused, a new change is needed (was: uploaded and placed on the day).
     assert _calls(fake, "cancel") == 0 and _calls(fake, "upload") == up
