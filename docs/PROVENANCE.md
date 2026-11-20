@@ -169,6 +169,16 @@ sealed before them cannot execute.
 - The commit adding this list: round 4 (APPROVE FOR PUSH) P3 items RV4-15
   (test), RV4-16 and RV4-17 (documentation); `R1-01A R4-01` markers; the
   register section for be07cfd; inventory. No `src/` change.
+- `73da76c` final independent audit of `ce7c840`, AF-01..AF-07
+  (`src/runspector/plan.py`, `store.py`, `write_guard.py`, `web/server.py`,
+  `web/static/cards.js`, `web-tests/cards.test.mjs`,
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_af_final_audit.py` and
+  `tests/test_r4_af_sigkill.py`; one changed expectation in
+  `tests/test_tools.py`, marked `R1-01A R4-AF-02`; register).
+- The commit after it: one more contract-level assertion and two tests in
+  `tests/test_r4_af_final_audit.py` (kill the builder mutants OR-wid,
+  AF2-prev, AF3-tried), the inventory, this entry, and the register's
+  mutation results. No `src/` change.
 
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.

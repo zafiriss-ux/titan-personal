@@ -105,6 +105,10 @@ def test_af01_orphan_rule_reads_the_store_and_accepts_only_a_done_claim_for_the_
     store.set_workout_schedule(wid, None, None, only_if=sid)
     assert plan._orphaned_schedule_claim(store, p["id"], 0, wid) is True
     assert plan._orphaned_schedule_claim(store, p["id"], 0, wid + 1) is False      # another workout
+    # Another workout of this app, also without a calendar id: the claim is
+    # 'done' for `wid`, not for it (contract level: the API never pairs them).
+    store.record_workout(wid + 7, name="other", kind="easy", spec_json="{}")
+    assert plan._orphaned_schedule_claim(store, p["id"], 0, wid + 7) is False
     for state in ("sending", "unknown", "in_flight"):
         with store._conn() as c:
             c.execute("UPDATE proposal_items SET state=? WHERE proposal_id=? AND item_index=?",
@@ -323,6 +327,48 @@ def test_af02_target_changed_after_the_check_is_disclosed_with_an_undo(store, to
     assert _calls(fake, "restore") == 1 and _on_day(fake, day) == [w1]
     assert _on_day(fake, day2) == [777_002]
     assert plan.read(swap["id"], store)["status"] == "undone"
+
+
+def test_af02_an_entry_found_gone_earlier_in_the_same_apply_withholds_its_group(store, today):
+    """Apply 1: W1's cancellation is unclear (the provider's calendar read
+    timed out before any request), W2's is refused (nothing sent). W1 is
+    then deleted in Connect. Apply 2 finds W1 gone (removed=False before
+    the group check) - W2, still as approved, is not taken off."""
+    fake = _Cancel()
+    day, w1, sid1, day2, w2, sid2, swap = _two_entry_swap(store, today, fake)
+    fake.data.update(mode="refuse_conn", calendar_timeout_once=True)
+    owner_apply(store, fake, swap["id"], today=today)
+    fake.data["mode"] = None
+    r = plan.read(swap["id"], store)["replaces"]
+    assert [x.get("removed") for x in r] == [None, None] and r[0].get("unclear") is True, r
+    fake.data["schedule"].pop(sid1)                      # gone in Connect
+    fake.data["calls"] = {}
+    out = owner_apply(store, fake, swap["id"], today=today)
+    after = plan.read(swap["id"], store)
+    assert _calls(fake, "cancel") == 0 and _calls(fake, "upload") == 0, out
+    assert _on_day(fake, day2) == [w2]
+    assert [x.get("removed") for x in after["replaces"]] == [False, False]
+    assert after["replaces"][1].get("withheld") is True
+
+
+def test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day(store, today):
+    """Control (N-3): W2's cancellation was attempted and refused in an
+    earlier apply; a later apply withholds it (W1's target changed). It was
+    attempted, so it holds another change's session on its day."""
+    fake = _Cancel()
+    day, w1, sid1, day2, w2, sid2, swap = _two_entry_swap(store, today, fake)
+    fake.data["mode"] = "refuse_conn"
+    owner_apply(store, fake, swap["id"], today=today)
+    fake.data["mode"] = None
+    fake.data["schedule"][sid1]["workoutId"] = 777_001
+    _sync_mirror(store, fake, today)
+    owner_apply(store, fake, swap["id"], today=today)
+    r = plan.read(swap["id"], store)["replaces"]
+    assert r[1].get("withheld") is True and _on_day(fake, day2) == [w2]
+    b = _add(store, today, day2)
+    fake.data["calls"] = {}
+    ob = owner_apply(store, fake, b["id"], today=today)
+    assert _calls(fake, "schedule") == 0 and _calls(fake, "upload") == 0 and ob.get("error"), ob
 
 
 def test_af02_a_withheld_entry_holds_no_other_change(store, today):

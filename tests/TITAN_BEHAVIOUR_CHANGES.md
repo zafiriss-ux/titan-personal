@@ -644,7 +644,7 @@ honest behaviour (`tests/test_r4_af_final_audit.py`; real SIGKILL in
 | Id | Severity | Disposition | Change | Tests |
 |---|---|---|---|---|
 | AF-01 | P2 | FIXED | The replay plan also matches an undo step whose claim is provably orphaned: the ledger's confirmed undo-side cancellation of the workout has no later `schedule` event, the app's record holds no calendar id, and the session's scheduling claim is `done` for that workout, all read from the store under the lock (`plan._orphaned_schedule_claim`, `Store.schedule_claim_holder`). The release is the same compare-and-delete. WRITER_CONTRACTS "Not claimed" corrected. | `test_af01_*` (3), `test_r4_af_sigkill::test_k4_*`, `test_k5_*` |
-| AF-02 | P2 | FIXED | `apply` checks every target of a replacement group (`plan._replacement_groups`) before any cancellation; if one is not as approved, the rest of that group is `withheld` (never sent) and its sessions are refused. A target that changes after that check (the conditional cancellation refuses it) is disclosed: `taken_off_list` in the card view for every proposal; the card names what came off and offers the undo whenever the adapter can undo. | `test_af02_*` (6 incl. 2 parametrized ids), `cards.test.mjs` AF-02 case |
+| AF-02 | P2 | FIXED | `apply` checks every target of a replacement group (`plan._replacement_groups`) before any cancellation; if one is not as approved, the rest of that group is `withheld` (never sent) and its sessions are refused. A target that changes after that check (the conditional cancellation refuses it) is disclosed: `taken_off_list` in the card view for every proposal; the card names what came off and offers the undo whenever the adapter can undo. | `test_af02_*` (8 incl. 2 parametrized ids), `cards.test.mjs` AF-02 case |
 | AF-03 | P2 | FIXED | A `NOT_REMOVED` entry holds another change's day unless the change wrote nothing and asked nothing for it: the first look found the approved id empty (`target_gone`), or AF-02 withheld it, and the ledger holds no `unschedule` for it. Refused, failed or changed-target removals still hold (N-3, R4-01 risk). Own sessions are always refused (R4-01). Rule written into WRITER_CONTRACTS. | `test_af03_*` (4, incl. two controls that still hold) |
 | AF-04 | P3 | PARTLY FIXED, rest documented | `effect` records `failure{class, nothing_sent}` for `schedule` as for `unschedule`; `nothing_sent` is True only for a `Denied` inside the effect (the provider declined the conditional put-back with exactly `False`). Such an event is no placement for another undo and does not hold another proposal's session; the own proposal keeps RV4-05. Hold text "has not come off" replaced. A refused-connection (class-name hint) scheduling stays an open question: documented limitation, fail closed. | `test_af04_*` (5) |
 | AF-05 | P3 | FIXED | Under the lock, before any replay write, `write_guard.refuse_in_recovery` (the `_matched_anchor` check): no read-side replay while the writer is locked for recovery. | `test_af05_*` |
@@ -672,3 +672,20 @@ honest behaviour (`tests/test_r4_af_final_audit.py`; real SIGKILL in
   corrections, M-3, F-A01, F-A01b, the reconciliation tool and
   `_created_nothing`. The `schedule` failure record is an addition in
   `effect` that changes none of their behaviour.
+
+### Mutation (builder, scratch copies, `PYTHONPATH=<copy>/src`)
+
+Subset: the auditor's 462-test set plus `test_r4_af_final_audit.py` and
+`test_r4_af_sigkill.py`, `-x`, offline (`unshare -rn`).
+
+- The auditor's `mut/mutants.py` (37 incl. BASE) on `73da76c`: BASE 486
+  passed; 34 killed, including RP-cad (by
+  `test_af06_stale_replay_never_releases_a_newer_eventless_claim`).
+  Survived: CD-undo and CB-undone, both judged equivalent by the auditor
+  (f3: the undo loop runs under the writer lock with no stale decision;
+  CB-undone: both callers skip undone holders first).
+- Builder mutants for the new code (19): all killed. OR-wid, AF2-prev and
+  AF3-tried survived the first run on `73da76c` and are killed by the three
+  tests added after it (`test_af01_orphan_rule_...` extra assertion,
+  `test_af02_an_entry_found_gone_earlier_in_the_same_apply_withholds_its_group`,
+  `test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day`).
