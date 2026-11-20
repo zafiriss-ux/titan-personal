@@ -255,7 +255,35 @@ approved, no other entry of that group is sent a cancellation: each is
 recorded `removed=False, withheld=True` ("did NOT remove ... part of a
 replacement that can no longer be made as approved ... file a new change"),
 and the group's sessions are refused (R4-01). A plain swap or a set of moves
-can therefore no longer become a net removal the athlete never approved.
+can therefore no longer become a net removal the athlete never approved -
+provided "as approved" includes the DAY. Before AG-02 (final audit of
+9cff22b) it did not: an entry the athlete moved to another day in Connect
+(same calendar id, same workout) passed the check, was cancelled on its new
+day, and the summary named the approved day. That claim was contradicted
+and is now restored by AG-02 below.
+
+**AG-02: the day is part of the target.** Every check made before a
+cancellation compares the day as well as (calendar id, workout id):
+
+- the AF-02 preflight and the apply loop (`plan._target_as_approved`): the
+  mirror row's day must equal the replaces entry's approved `day`. A moved
+  entry is "not as approved" (`removed=False`, never `target_gone`, so it
+  holds another change's day like any changed target, AF-03); its group is
+  withheld; the warning names both days ("it is no longer on D: moved to
+  D'"); nothing says "Removed from the calendar";
+- the undo loop (`plan.undo`): a session this proposal placed that the
+  mirror shows on another day is left alone ("moved to D' - left alone, the
+  calendar changed") and the undo is not complete;
+- the last-moment check `write_guard.owner_target` (both sides): the raw
+  provider row's `date` must equal the approved day of that calendar id in
+  the proposal file; otherwise `Denied('remote schedule moved to another
+  day')` and no cancellation is sent. A missing date refuses too. Only the
+  months of the approved days are read, so a move to another month finds no
+  row and is refused as "missing".
+
+Real provider behaviour (whether Connect keeps `workoutScheduleId` when an
+entry is dragged to another day) is NOT VERIFIED; the rule fails closed
+either way (`tests/test_r4_ag_final_audit.py::test_ag02_*`).
 
 The conditional cancellation stays the last-moment check: a target can
 still change between that check and its own cancellation (the mirror is
@@ -364,11 +392,38 @@ declined put-back a new undo of that proposal still does not put it back
 
 Limitation (AF-04, P3, fail closed): a scheduling failure that proves
 nothing only by a class-name hint (a refused connection) is recorded with
-`nothing_sent: False` and still holds as before. Those hints have no
-contract basis (see "`_created_nothing` hints" below), so they never grant
-a put-back beside a session. Its claim is released as before, so that
-proposal itself can be applied again; an undo held by it waits for
-reconciliation.
+`nothing_sent: False` and still holds as before. Its claim is released as
+before, so that proposal itself can be applied again; an undo held by it
+waits for reconciliation.
+
+**AG-03: the hints are judged two ways - documented asymmetry, not
+resolved.** The AF-04 rationale "the hints have no contract basis, so they
+never grant ..." is true for the undo side only. The same `_created_nothing`
+hints (class names, 4xx) DO grant on the apply side:
+
+- `plan._place` releases the scheduling claim and tells the athlete the
+  proposal can be applied again, so the apply RETRIES the scheduling;
+- `write_guard.effect` records an `unschedule` failure with
+  `nothing_sent=_created_nothing(exc)`, which lets that cancellation be
+  sent again;
+- while every undo (`_placed_after_removal`, `_uncertain_items`, the
+  proposal's own undo) counts the refused scheduling as an unconfirmed
+  `schedule` event - possibly placed - until reconciliation.
+
+So one refused connection can make the apply place the session again
+(confirmed) while another change's undo on that day stays refused and the
+placing proposal's own undo never closes. This fails closed for the undo;
+the apply-side retry rests on the hint. Making the apply strict too (no
+claim release on a hint) changes seven established liveness expectations
+(`test_tools` resume and retry tests, `test_writer_response_matrix`
+`exception-before-send`, two `test_r4_review_probes`), so it was not made in
+this round; the choice is the Owner's (R1-01A AG-03). What changed: the
+apply's text no longer contradicts the undo's. Only a `Denied` (proved) says
+"apply the proposal again"; a hint says "uploaded but NOT scheduled as far
+as this app can confirm ... Garmin's error suggests nothing was placed,
+which is not proven: look at D in your Garmin calendar; if it is not there,
+apply the proposal again". Pinned by
+`tests/test_r4_ag_final_audit.py::test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed`.
 
 ### RV4-04: a refused session is not pending
 
@@ -499,7 +554,34 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   crash between those two writes (AF-01). An unknown outcome stays unknown
   (fail closed). A confirmed SCHEDULING (a placement, RV4-08, or a
   restoration, AF-07) lost before the record or file is NOT recovered; see
-  the limitations below.
+  the limitations below. The replay does NOT redo the OTHER proposal's
+  `taken_off_by` file mark either (written best effort by
+  `_mark_taken_off`, after the fact, matched by the other file's
+  `schedule_id`). Before AG-01 (final audit of 9cff22b) the undo's "a later
+  change moved it on" guard read only that mark, so a crash, a caught
+  `OSError` or the placing proposal's own stale file let an undo put the
+  original back beside its moved copy. The guard is now decided from the
+  ledger (`plan._moved_on`, below); the mark is kept as an extra signal and
+  for display.
+- **AG-01: "moved on" from the ledger.** `plan._moved_on(store, P, item)`
+  is True when, for the item's workout W:
+  - P holds a CONFIRMED `schedule` receipt (S, W) - whatever P's file says;
+  - ANOTHER proposal holds an apply-side `unschedule` of exactly (S, W),
+    confirmed or unknown. Only an unknown event recorded
+    `failure: {class: Denied, nothing_sent: true}` (the provider answered
+    exactly False: it stayed) does not count;
+  - and the LAST `schedule` of W after that cancellation is missing, not
+    confirmed, or has a receipt id that is not the app's current record for
+    W. With the record empty it counts as put back only when P's own
+    confirmed undo-side `unschedule` of that receipt follows it (P's undo
+    in progress, or its re-run after it died between the cancellation and
+    the file save).
+  Any proposal's confirmed put-back of W that the record still shows ends
+  the condition (the later change was undone first, so the earlier undo
+  works). Loss of evidence refuses. Undo refuses the put-back ("a later
+  change moved it on - undo that one first") when the mark OR this rule
+  says so. Pinned in-process by `test_r4_ag_final_audit.py::test_ag01_*`
+  and with a real SIGKILL and fresh processes by `test_r4_ag_sigkill.py`.
 
 ## Known limitations found by the R4 review (pre-existing, not changed)
 
@@ -545,4 +627,7 @@ Two cases are decisive by our own construction:
 - `IncompleteReceipt` / `AmbiguousOutcome`, which are never a no-effect.
 
 A misclassified real exception could release a claim for a write that
-happened. This is a known limitation; it is not a verified guarantee.
+happened. This is a known limitation; it is not a verified guarantee. The
+hints still grant a scheduling retry and a re-sendable cancellation on the
+apply side, while every undo treats the same scheduling as possibly placed
+(AG-03 above).

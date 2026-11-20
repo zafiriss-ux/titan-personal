@@ -143,6 +143,17 @@ These commits change the policy digest again.
   documentation-only commit narrowing the kept-file sentence in
   `docs/WRITER_CONTRACTS.md` (coach swaps are held through the ledger only).
 
+- The commit after `9cff22b`: final independent audit of `9cff22b`,
+  AG-01..AG-04 (`src/runspector/plan.py`: `_moved_on`, `_target_as_approved`,
+  `_scheduled_day`, the undo loop's day check, the AG-03 text;
+  `src/runspector/write_guard.py`: the day check in `owner_target`;
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_ag_final_audit.py` and
+  `tests/test_r4_ag_sigkill.py`; register; inventory). No changed
+  expectation. Three earlier claims corrected in WRITER_CONTRACTS and the
+  register: "Not claimed" (the `taken_off_by` mark is not replayed), the
+  AF-02 "no net removal" claim (holds once the day is compared) and the
+  AF-04 hints rationale (true for the undo side only).
+
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 
@@ -179,6 +190,17 @@ sealed before them cannot execute.
   `tests/test_r4_af_final_audit.py` (kill the builder mutants OR-wid,
   AF2-prev, AF3-tried), the inventory, this entry, and the register's
   mutation results. No `src/` change.
+
+- The commit after `9cff22b`: final independent audit of `9cff22b`,
+  AG-01..AG-04 (`src/runspector/plan.py`: `_moved_on`, `_target_as_approved`,
+  `_scheduled_day`, the undo loop's day check, the AG-03 text;
+  `src/runspector/write_guard.py`: the day check in `owner_target`;
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_ag_final_audit.py` and
+  `tests/test_r4_ag_sigkill.py`; register; inventory). No changed
+  expectation. Three earlier claims corrected in WRITER_CONTRACTS and the
+  register: "Not claimed" (the `taken_off_by` mark is not replayed), the
+  AF-02 "no net removal" claim (holds once the day is compared) and the
+  AF-04 hints rationale (true for the undo side only).
 
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.

@@ -677,6 +677,13 @@ def owner_target(client,schedule_id):
         matches.extend(r for r in raw['calendarItems'] if str(r.get('id'))==str(schedule_id))
     if len(matches)!=1 or matches[0].get('itemType')!='workout' or str(matches[0].get('workoutId'))!=str(wid):
         raise Denied('remote schedule missing, changed or ambiguous')
+    # R1-01A AG-02: the entry must still be on the day it was approved for.
+    # An entry moved to another day (same calendar id, same workout) is a
+    # changed target: never cancelled on trust. Missing date: refused too.
+    days={int(i['schedule_id']):i.get('day') for i in p['items'] if i.get('schedule_id')}
+    days.update({int(r['schedule_id']):r.get('day') for r in p.get('replaces',[])})
+    if str(matches[0].get('date') or '')[:10]!=str(days.get(int(schedule_id)) or '')[:10]:
+        raise Denied('remote schedule moved to another day')
     if not callable(getattr(client,'conditional_unschedule_workout',None)):
         raise Denied('provider has no atomic conditional cancellation; operator reconciliation required (TOCTOU)')
     return int(wid),matches[0]

@@ -689,3 +689,81 @@ Subset: the auditor's 462-test set plus `test_r4_af_final_audit.py` and
   tests added after it (`test_af01_orphan_rule_...` extra assertion,
   `test_af02_an_entry_found_gone_earlier_in_the_same_apply_withholds_its_group`,
   `test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day`).
+
+## Final audit of 9cff22b (2026-11-20): AG-01 .. AG-04
+
+Internal independent audit of `9cff22b` (`AUDIT-9cff22b.md`): one P1, one
+P2, two P3, gate FAIL. The auditor's probes are kept as tests that require
+the safe and honest behaviour (`tests/test_r4_ag_final_audit.py`; real
+SIGKILL and fresh processes in `tests/test_r4_ag_sigkill.py`).
+
+| Id | Severity | Disposition | Change | Tests |
+|---|---|---|---|---|
+| AG-01 | P1 | FIXED | The undo's "a later change moved it on" guard is decided from the writer ledger (`plan._moved_on`), not only from the best-effort `taken_off_by` file mark. Moved on: this proposal's CONFIRMED `schedule` receipt (S, W) has an apply-side `unschedule` of exactly (S, W) by another proposal, confirmed or unknown (only an exact decline, `failure{Denied, nothing_sent: true}`, does not count), and no later confirmed scheduling of W is what the app's record holds now. With the record empty, only this proposal's own confirmed undo-side cancellation of that later placement counts as put back (its own crash window). Loss of evidence refuses. The mark still refuses too. | `test_ag01_*` (10 incl. 2 parametrized ids), `test_r4_ag_sigkill::test_g1_*`, `test_g2_*` |
+| AG-02 | P2 | FIXED | The day is part of the target. The AF-02 preflight and the apply loop (`plan._target_as_approved`), the undo loop, and `write_guard.owner_target` (raw provider row) compare the entry's day with the approved day. A moved entry is a changed target: never cancelled, its group withheld, the warning names both days, no "Removed from the calendar". | `test_ag02_*` (6 incl. 2 parametrized ids) |
+| AG-03 | P3 | DOCUMENTED, pinned; text fixed | Making the apply strict (no claim release on a class-name hint) changes seven established liveness expectations, so the asymmetry is kept and written down precisely in WRITER_CONTRACTS ("AG-03"); the choice is the Owner's. The apply's text no longer contradicts the undo's: only a `Denied` says "apply the proposal again"; a hint says "NOT scheduled as far as this app can confirm ... not proven: look at D". | `test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed` |
+| AG-04 | P3 | FIXED (test gap) | The auditor's two probes adopted; they kill W3 and W4 (adapted to the AG-02 code). | `test_ag04_gone_target_withholds_its_group_mate`, `test_ag04_past_day_target_withholds_its_group_mate` |
+
+N-1: Owner policy, not changed. N-2: `test_tools.py::test_a_swap_entry_that_changed_is_left_and_the_next_one_is_still_removed`
+is NOT renamed. Its docstring and the `R1-01A R4-AF-02` marker say why its
+name no longer describes the assertion; the inventory id stays stable.
+
+### Claims corrected (the audit's three contradicted claims)
+
+- WRITER_CONTRACTS "Not claimed": the replay never redoes the other
+  proposal's `taken_off_by` mark. The guard no longer depends on it (AG-01).
+- AF-02 "a plain swap or a set of moves can no longer become a net removal
+  the athlete never approved": true only once "as approved" includes the
+  day (AG-02). The AF-02 row above is read with that correction.
+- AF-04 "the hints have no contract basis, so they never grant ...": true for
+  the undo side only. The apply side retries a scheduling and re-sends a
+  cancellation on the same hints (AG-03).
+
+### Existing expectations changed
+
+- None. No test or assertion was deleted, skipped, xfailed or weakened.
+  `tests/reproduce_dependencies.py` and `tests/reproduce_replay_race.py` are
+  byte-identical.
+
+### Not changed
+
+- Option A, legitimate same-day doubles, the conservative undo guard (F-4,
+  R4-02), RV4-05, the eight earlier corrections, AF-01..AF-07, M-3, F-A01,
+  F-A01b, the reconciliation tool and `_created_nothing`.
+- The auditor's `af04` and `test_af04_refused_connection_does_not_hold_another_undo_after_it_was_resolved`
+  probes still fail, by the documented AG-03 asymmetry (fail closed).
+
+### Mutation (builder, scratch copy of the AG candidate, `PYTHONPATH=<copy>/src`)
+
+Subset: the 462-test set used for AF, plus `test_r4_af_*`, `test_r4_ag_*`
+and `tests/test_tools.py`, `-x`, offline (`unshare -rn`); 669 tests on the
+unmutated control. Builder mutants (`mutants_ag.py`, 24 plus BASE) on the
+AG candidate before its last three tests were added:
+
+- Killed (15): MO-mark-only, MO-unknown, MO-denied, MO-later, MO-empty,
+  MO-empty-never (liveness), AG2-day, AG2-loop, AG2-ot, AG2-undo, AG2-text,
+  AG3-qual, AG3-proven, and the auditor's W3 and W4 (adapted to
+  `_target_as_approved`: killed by `test_ag04_past_day_*` and
+  `test_ag04_gone_*`).
+- Survived, then killed by a test added after the run (2): AG2-pre (the
+  preflight without the day) by `test_ag02_moved_target_withholds_its_group_mate`;
+  MO-rec (the record id not compared) by
+  `test_ag01_a_record_that_disagrees_with_the_last_put_back_counts_as_moved_on`.
+  Each re-checked on a scratch copy: the new test fails on the mutant.
+- Survived, judged equivalent or stricter only (7), never more permissive in
+  a reachable state:
+  - MO-mine-any, MO-mine-unk: counting other proposals' or unknown receipts
+    as this proposal's only adds cancellations that count as "off" (stricter);
+    an unknown `schedule` event carries no receipt id in the app's paths.
+  - MO-own, MO-action: an apply-side cancellation of a proposal's own
+    receipt, or another proposal's undo-side cancellation of it, is not
+    reachable (a proposal cannot replace its own session; an undo takes off
+    only what its own file and receipts name, `owner_target`); counting them
+    would only refuse more.
+  - MO-sid: counting a cancellation of W under any calendar id only refuses
+    more; every such cancellation by another change is a real move-on.
+  - MO-last-unc: an unknown last scheduling with a receipt id cannot match
+    the record (the record is written only after a confirmed receipt).
+  - MO-empty-own: an undo-side cancellation of W's last put-back by a
+    proposal other than this one is not reachable (the put-back is restored
+    into this proposal's file; the other proposal is `undone`).
