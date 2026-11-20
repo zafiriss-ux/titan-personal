@@ -1098,6 +1098,15 @@ class Store:
                                    (str(proposal_id), int(-1000 - index), int(only_done_for)))
             return cur.rowcount > 0
 
+    def schedule_claim_holder(self, proposal_id: str, index: int) -> tuple[str, int | None] | None:
+        """`(state, workout id)` of the claim on the SCHEDULING of session
+        `index` (the same index space as `release_schedule_claim`), or `None`
+        when nothing holds it. Read-only (R1-01A AF-01)."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT state, workout_id FROM proposal_items WHERE proposal_id = ? "
+                               "AND item_index = ?", (str(proposal_id), int(-1000 - index))).fetchone()
+        return (row["state"], row["workout_id"]) if row else None
+
     def reap_stale_claims(self, minutes: int = CLAIM_STALE_MINUTES) -> int:
         """Drop claims whose apply never came back, so the session can be tried
         again. Only `in_flight` rows: a claim the apply could not resolve is

@@ -270,6 +270,17 @@ def _matched_anchor(store, row, *, legacy=False):
         raise Denied('recovery required: external policy disagreement')
     return external
 
+def refuse_in_recovery(store):
+    """Read-only (R1-01A AF-05): raise Denied while an initialized writer is
+    locked for operator recovery - the external anchor is missing, invalid or
+    disagrees with the database (`_matched_anchor`, the check `current` makes
+    for every writer). The ledger replay of a read obeys it: no automatic
+    replay while recovery is required. An uninitialized store has no writer
+    and no ledger to replay; nothing to refuse."""
+    row=_row(store)
+    if row is not None:
+        _matched_anchor(store,row)
+
 def _local_owner(store,principal):
     # Administrative transitions are exposed ONLY by local CLI, never by HTTP
     # or MCP. The OS user owning private installation/anchor files is trusted.
@@ -489,6 +500,24 @@ def effect(operation, evidence=None):
                 nothing=isinstance(exc,Exception) and plan._created_nothing(exc)
                 ev=dict(evidence) if isinstance(evidence,dict) else {}
                 ev['failure']={'class':type(exc).__name__[:60],'nothing_sent':bool(nothing)}
+                with store._conn() as c:
+                    c.execute("UPDATE writer_events SET evidence=? WHERE seq=?",
+                              (json.dumps(ev,sort_keys=True,default=repr),seq))
+            except Exception:  # noqa: BLE001 - recording must never mask the failure
+                pass
+        elif operation=='schedule':
+            # R1-01A AF-04: the same bounded record for a scheduling. The
+            # event stays 'unknown'. `nothing_sent` is True ONLY for a
+            # `Denied` raised inside the effect: the provider declined the
+            # conditional scheduling with exactly `False`
+            # (`garmin.restore_schedule`), nothing was scheduled by our own
+            # construction. Class-name hints (a refused connection) are NOT
+            # read here: they have no contract basis (WRITER_CONTRACTS,
+            # `_created_nothing` hints), so such an event stays an open
+            # question, as before.
+            try:
+                ev=dict(evidence) if isinstance(evidence,dict) else {}
+                ev['failure']={'class':type(exc).__name__[:60],'nothing_sent':isinstance(exc,Denied)}
                 with store._conn() as c:
                     c.execute("UPDATE writer_events SET evidence=? WHERE seq=?",
                               (json.dumps(ev,sort_keys=True,default=repr),seq))

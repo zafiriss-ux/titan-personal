@@ -242,6 +242,54 @@ new change (a new preview and approval). Two independently approved sessions
 on one day are still allowed: an addition with no attempted removal on its
 day holds nothing.
 
+**AF-02: a replacement is taken off only whole.** Before `apply` cancels
+anything it groups the replaces entries by the sessions that take their
+place (`plan._replacement_groups`, built on `_depends_on`: two entries are in
+one group when one session depends on both, transitively; a plain removal
+no session depends on is a group of its own). Every target of a group is
+checked first with the same positive test the cancellation loop makes
+(the mirror still shows the approved workout under the approved id, its day
+and its session's day have not passed), and an entry an earlier apply
+already found `removed=False` counts too. If any target of a group is not as
+approved, no other entry of that group is sent a cancellation: each is
+recorded `removed=False, withheld=True` ("did NOT remove ... part of a
+replacement that can no longer be made as approved ... file a new change"),
+and the group's sessions are refused (R4-01). A plain swap or a set of moves
+can therefore no longer become a net removal the athlete never approved.
+
+The conditional cancellation stays the last-moment check: a target can
+still change between that check and its own cancellation (the mirror is
+older than Garmin). Then an entry of the group may already be off when a
+later one is refused. That outcome is disclosed: the card view carries
+`taken_off_list` (title and day of every entry the proposal took off and has
+not put back) for every proposal, a plain swap as well as a change. While
+the proposal is not fully on Garmin the card names those entries ("Already
+taken off your calendar by this change: ...") and offers "Undo the change"
+whenever the adapter can undo (`can_undo`); otherwise it says to use Garmin
+Connect. The undo puts them back (an established removal is restored as
+before).
+
+**AF-03: which `NOT_REMOVED` holds ANOTHER change's day.** The rule
+(`plan._hold_state`, `own=False`):
+
+- a removal that was refused or failed holds the day until it has passed
+  (N-3): a cancellation was sent or attempted (`rev` > 0 from an earlier
+  look, or the ledger holds an `unschedule` for it), or its outcome is
+  unclear or unresolved;
+- a removal whose target CHANGED (the approved calendar id now holds
+  another workout) holds the day: something is still on the calendar
+  there, which is the R4-01 risk;
+- a removal that wrote nothing and asked nothing holds nothing: the FIRST
+  look found nothing under the approved calendar id (`target_gone`), or
+  AF-02 withheld it (`withheld`), and the ledger holds no `unschedule` for
+  it. Nothing of that change is or can be on the day, and it can never be
+  undone, so a hold would last until the day had passed for no reason.
+
+The change's OWN sessions are refused in every case (R4-01: a missing or
+changed target never turns a replacement into an addition). This restores
+the be07cfd behaviour for the no-op case only
+(`tests/test_r4_af_final_audit.py::test_af03_*`).
+
 Classification of the other `removed` readers: display and route pre-checks
 (`server.py`, `plan.changes_on_calendar`, `plan.describe_result`,
 `plan.taken_off_workouts`) and bookkeeping (`_reconcile`, `_finish`, the
@@ -301,6 +349,26 @@ flags a put-back beside such a placement.
 Known coarseness: an unknown `schedule` event whose claim
 `_created_nothing` later released still blocks the undo; reconciliation
 settles it.
+
+AF-04: a scheduling failure is recorded on its event as for a cancellation
+(`failure: {class, nothing_sent}`, bounded; the event stays `unknown`).
+`nothing_sent` is True only for a `Denied` raised inside the effect: the
+provider declined the conditional put-back with exactly `False`
+(`garmin.restore_schedule`), so nothing was scheduled by our own
+construction. Such an event (`plan._scheduled_nothing`) is no placement for
+another proposal's undo, and it does not make another proposal's session
+wait (`_last_schedule_of_workout(for_others=True)` in `_removals_elsewhere`).
+The proposal's OWN undo, apply and replay keep the strict rule: after a
+declined put-back a new undo of that proposal still does not put it back
+(RV4-05, unchanged).
+
+Limitation (AF-04, P3, fail closed): a scheduling failure that proves
+nothing only by a class-name hint (a refused connection) is recorded with
+`nothing_sent: False` and still holds as before. Those hints have no
+contract basis (see "`_created_nothing` hints" below), so they never grant
+a put-back beside a session. Its claim is released as before, so that
+proposal itself can be applied again; an undo held by it waits for
+reconciliation.
 
 ### RV4-04: a refused session is not pending
 
@@ -390,6 +458,30 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   replays. Every `Store._conn` also takes the writer lock (blocking), so a
   reader's ordinary database reads do wait behind a running apply. That is a
   block, not a deadlock: the writer waits for nothing the reader holds.
+- **Not while recovery is required (AF-05).** Under the lock, before any
+  replay write, `write_guard.refuse_in_recovery` checks the external anchor
+  against the database (`_matched_anchor`, the check every writer makes in
+  `current`). A missing, invalid or disagreeing anchor raises `Denied`:
+  nothing is replayed, nothing changes. An uninitialized store has no writer
+  and no ledger, so there is nothing to refuse.
+- **An orphaned claim is recovered (AF-01).** The undo loop and the replay
+  write the app's record (no calendar id) and then release the claim: two
+  durable writes. A crash between them left the claim `done` for a session
+  that is off Garmin, and the apply said "another apply is scheduling it"
+  for ever. The replay plan now also matches an undo step when, read from
+  the store under the lock (`plan._orphaned_schedule_claim`): the ledger
+  holds this proposal's CONFIRMED undo-side cancellation of that (schedule
+  id, workout) with no `schedule` event of the workout after it (confirmed
+  or unknown), the app's record of the workout holds no calendar id, and
+  the scheduling claim of that session is `done` for that workout. Such a
+  claim is provably the one the cancellation took off: a newer scheduling
+  of the workout cannot reach `done` without a later `schedule` event
+  (`effect` commits it before the request), and none can be claimed while
+  this claim stands. The release is the same compare-and-delete. A claim
+  in any other state, for another workout, or with a later scheduling is
+  never released, and the decision acted on is the in-lock one (invariants
+  D and F; `test_r4_af_final_audit.py::test_af01_*`, real SIGKILL in
+  `test_r4_af_sigkill.py`).
 - **Compare-and-delete claim release.** `Store.release_schedule_claim(...,
   only_done_for=workout)` deletes the claim only while it is `done` for that
   workout, in one SQL statement. The undo loop and the replay both use it.
@@ -401,8 +493,13 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   holder's flock is released by the kernel.
 - **Not claimed.** There is no single transaction across SQLite, the proposal
   files and Garmin. A crash between steps leaves the ledger ahead of the
-  record or file; the next locked replay finishes it idempotently, and an
-  unknown outcome stays unknown (fail closed).
+  record, the claim or the file. For a CONFIRMED cancellation the next
+  locked replay finishes it idempotently: the replaces entry and the
+  record (apply side); the record and the claim (undo side), including a
+  crash between those two writes (AF-01). An unknown outcome stays unknown
+  (fail closed). A confirmed SCHEDULING (a placement, RV4-08, or a
+  restoration, AF-07) lost before the record or file is NOT recovered; see
+  the limitations below.
 
 ## Known limitations found by the R4 review (pre-existing, not changed)
 
@@ -415,6 +512,18 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   holds the receipt. Recovering the association from the receipt under the
   lock is a separate item
   (`tests/test_r4_review_probes.py::test_pr6_receipt_then_crash_never_duplicates_and_is_never_undone`).
+- **AF-07: a confirmed restoration lost before the file.** The process can
+  die after the ledger confirmed an undo's put-back and before the proposal
+  file followed (`_untake`, the file save). It fails closed: no second
+  put-back, the change is never `undone`, a re-apply schedules nothing (the
+  put-back hold). But the change stays `applied`, every later undo is
+  refused ("may be back on the calendar"), its file is kept, and the
+  restored workout is associated with nothing. Same class as RV4-08:
+  recovering the association from the confirmed receipt under the lock is
+  a separate item (pinned fail closed by
+  `tests/test_r4_af_final_audit.py::test_af07_confirmed_restore_then_crash_never_restores_twice`
+  and, with a real SIGKILL,
+  `tests/test_r4_af_sigkill.py::test_k3_sigkill_after_a_confirmed_restore_fails_closed`).
 - **RV4-09: nested lock in `cleanup`.** `cleanup()` and
   `write_authority_json(db=None)` lock `paths.db_path()`, which can nest
   inside `store.path`'s lock. If the two paths differ (tests or a

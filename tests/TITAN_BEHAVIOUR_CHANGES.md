@@ -561,8 +561,17 @@ Results:
   - g3: an `unschedule` the ledger holds with an unchanged file needs a
     crash between a proven no-op and the file save;
   - f4: a row with `workout_id` set is always `done`, see below.
-- **Equivalent, survive:** f2, f3 (the claim release at the replay and undo
-  call sites made unconditional). In `Store`, the only statement that sets
+- **Survive:** f2, f3 (the claim release at the replay and undo call sites
+  made unconditional). **Correction (final audit of ce7c840, AF-06): f2 is
+  NOT equivalent.** A stale reader that decided before the lock, while a
+  newer apply recovered, claimed the scheduling (`sending`) and died before
+  its `schedule` event existed, still has the step in its in-lock re-plan
+  (no later event), and an unconditional release deletes the newer claim.
+  The auditor reached that state through the API (probe af11); it is now
+  `tests/test_r4_af_final_audit.py::test_af06_stale_replay_never_releases_a_newer_eventless_claim`,
+  which kills the f2-equivalent mutant RP-cad. The argument below holds for
+  f3 (the undo loop runs under the writer lock with no stale decision) and
+  for `done` claims only. In `Store`, the only statement that sets
   `workout_id` also sets `state='done'` (`record_proposal_item`). Every
   other UPDATE requires `workout_id IS NULL` or `state='in_flight'`. A
   schedule association with a calendar id is written (`record_workout`)
@@ -623,3 +632,43 @@ Results:
 - RV4-17 (P3): documented, not changed (see WRITER_CONTRACTS).
 - No source change after `8b550d2`; the commit after it adds this test,
   documentation and two `R1-01A R4-01` markers only.
+
+## Final audit of ce7c840 (2026-11-20): AF-01 .. AF-07
+
+Internal independent audit of `ce7c840`
+(`r1/evidence/r4-final-audit-ce7c840/AUDIT-ce7c840.md`): no P1, three P2,
+four P3. The auditor's probes are kept as tests that require the safe and
+honest behaviour (`tests/test_r4_af_final_audit.py`; real SIGKILL in
+`tests/test_r4_af_sigkill.py`; the card in `web-tests/cards.test.mjs`).
+
+| Id | Severity | Disposition | Change | Tests |
+|---|---|---|---|---|
+| AF-01 | P2 | FIXED | The replay plan also matches an undo step whose claim is provably orphaned: the ledger's confirmed undo-side cancellation of the workout has no later `schedule` event, the app's record holds no calendar id, and the session's scheduling claim is `done` for that workout, all read from the store under the lock (`plan._orphaned_schedule_claim`, `Store.schedule_claim_holder`). The release is the same compare-and-delete. WRITER_CONTRACTS "Not claimed" corrected. | `test_af01_*` (3), `test_r4_af_sigkill::test_k4_*`, `test_k5_*` |
+| AF-02 | P2 | FIXED | `apply` checks every target of a replacement group (`plan._replacement_groups`) before any cancellation; if one is not as approved, the rest of that group is `withheld` (never sent) and its sessions are refused. A target that changes after that check (the conditional cancellation refuses it) is disclosed: `taken_off_list` in the card view for every proposal; the card names what came off and offers the undo whenever the adapter can undo. | `test_af02_*` (6 incl. 2 parametrized ids), `cards.test.mjs` AF-02 case |
+| AF-03 | P2 | FIXED | A `NOT_REMOVED` entry holds another change's day unless the change wrote nothing and asked nothing for it: the first look found the approved id empty (`target_gone`), or AF-02 withheld it, and the ledger holds no `unschedule` for it. Refused, failed or changed-target removals still hold (N-3, R4-01 risk). Own sessions are always refused (R4-01). Rule written into WRITER_CONTRACTS. | `test_af03_*` (4, incl. two controls that still hold) |
+| AF-04 | P3 | PARTLY FIXED, rest documented | `effect` records `failure{class, nothing_sent}` for `schedule` as for `unschedule`; `nothing_sent` is True only for a `Denied` inside the effect (the provider declined the conditional put-back with exactly `False`). Such an event is no placement for another undo and does not hold another proposal's session; the own proposal keeps RV4-05. Hold text "has not come off" replaced. A refused-connection (class-name hint) scheduling stays an open question: documented limitation, fail closed. | `test_af04_*` (5) |
+| AF-05 | P3 | FIXED | Under the lock, before any replay write, `write_guard.refuse_in_recovery` (the `_matched_anchor` check): no read-side replay while the writer is locked for recovery. | `test_af05_*` |
+| AF-06 | P3 | FIXED (test gap) | The auditor's af11 adopted; it kills mutant RP-cad. The f2 "equivalent" statement above is corrected. | `test_af06_*` |
+| AF-07 | P3 | DOCUMENTED (fails closed) | Limitation added to WRITER_CONTRACTS beside RV4-08; pinned fail closed. | `test_af07_*`, `test_r4_af_sigkill::test_k3_*` |
+
+### Existing expectations changed
+
+- `tests/test_tools.py::test_a_swap_entry_that_changed_is_left_and_the_next_one_is_still_removed`
+  (marked `R1-01A R4-AF-02`). It asserted the unsafe AF-02 behaviour: a plain
+  swap replacing two entries, the first changed in Connect, and the second
+  still taken off (a net removal; the replacement itself is refused since
+  R4-01). It now asserts that the second stays on the calendar, is named
+  ("did NOT remove ... Tempo 3x10"), and both entries end `removed=False`.
+  The first entry's assertions are unchanged. The test keeps its name so the
+  inventory id stays stable; its docstring says why.
+- Nothing else. No test or assertion was deleted, skipped, xfailed or
+  weakened. `tests/reproduce_dependencies.py` and
+  `tests/reproduce_replay_race.py` are byte-identical.
+
+### Not changed
+
+- Option A, legitimate same-day doubles, the conservative undo guard (F-4,
+  R4-02), RV4-05 (own undo after a declined put-back), the eight earlier
+  corrections, M-3, F-A01, F-A01b, the reconciliation tool and
+  `_created_nothing`. The `schedule` failure record is an addition in
+  `effect` that changes none of their behaviour.

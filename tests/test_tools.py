@@ -2381,7 +2381,13 @@ def test_a_calendar_step_another_apply_holds_is_left_to_it(store, today):
 def test_a_swap_entry_that_changed_is_left_and_the_next_one_is_still_removed(store, today):
     """Two entries to replace; between the proposal and the yes, the first
     calendar id came to hold another workout. That one is left alone and
-    named, and the second is still taken off."""
+    named.
+
+    R1-01A R4-AF-02: the second is NOT taken off any more (the name is kept
+    for the test inventory). Both entries are replaced by one session, so
+    they are one replacement group; with one target not as approved, taking
+    the other off was a net removal the athlete never approved (the
+    replacement itself is refused, R4-01). It stays, and is named."""
     from runspector import plan
 
     fake, p = _swap(store, today, (777, 4242, "VO2max 5x3"), (778, 4343, "Tempo 3x10"))
@@ -2390,8 +2396,10 @@ def test_a_swap_entry_that_changed_is_left_and_the_next_one_is_still_removed(sto
          ScheduledWorkout(778, today, workout_id=4343, title="Tempo 3x10", sport="running")],
         today, today)
     out = owner_apply(store, fake, p["id"], today=today)
-    assert 777 in fake.data["schedule"] and 778 not in fake.data["schedule"]
+    assert 777 in fake.data["schedule"] and 778 in fake.data["schedule"]   # R1-01A R4-AF-02
     assert 'did NOT remove schedule 777 ("VO2max 5x3")' in " ".join(out["warnings"])
+    assert 'did NOT remove "Tempo 3x10"' in " ".join(out["warnings"])          # R1-01A R4-AF-02
+    assert [r.get("removed") for r in plan.read(p["id"], store)["replaces"]] == [False, False]
 
 
 def test_undo_finds_a_session_whose_apply_never_saved_the_file(store, today):

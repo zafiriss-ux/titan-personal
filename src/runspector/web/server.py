@@ -153,7 +153,15 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             "refused": plan.refused_items(p),
             # RV4-13: other changes whose NOT_REMOVED hold no undo can end.
             "stuck_by": [str(x)[:40] for x in (p.get("stuck_by") or [])][:8],
-            "warnings": list(p.get("warnings") or [])[:5]}
+            "warnings": list(p.get("warnings") or [])[:5],
+            # R1-01A AF-02: what this proposal took off the calendar and has
+            # not put back - named on the card (with an undo) whenever the
+            # proposal is not fully on Garmin, for a plain swap as for a change.
+            "taken_off_list": [{"title": str(r.get("title") or "session")[:80],
+                                "day": str(r.get("day") or "")[:10]}
+                               for r in (p.get("replaces") or [])[:14]
+                               if isinstance(r, dict) and r.get("removed") is True
+                               and not r.get("restored")]}
     # R1-01A D1/D2/D4: what the configured Garmin adapter can really do. No
     # button is offered for an effect it is known not to support.
     from .. import garmin

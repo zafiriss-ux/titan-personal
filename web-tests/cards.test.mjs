@@ -756,3 +756,39 @@ test("renderProposal: a hold by a change that cannot be undone is refused, not o
   assert.match(waits, /waits - Easy run 40 min/);
   assert.doesNotMatch(waits, /cannot be undone/);
 });
+
+test("renderProposal: what a swap already took off is named, with the undo (R1-01A AF-02)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  // A plain swap: the first target came off, the second changed between the
+  // check and its cancellation - not complete, status still "open".
+  const base = { id: "p-20260612-090000-af02", day: "2026-06-12", days: 1, status: "open",
+    pending: 1, refused: 0, retry_off: 0, workouts: [], preview: "…", can_undo: true,
+    taken_off_list: [{ title: "Easy run 40 min", day: "2026-06-12" }] };
+  const waiting = flat(renderProposal(base));
+  assert.match(waiting, /Already taken off your calendar by this change: Easy run 40 min \(2026-06-12\)/);
+  assert.match(waiting, /not everything of this change is on Garmin/);
+  assert.match(waiting, /data-undo=/);
+  assert.match(waiting, /Undo the change/);
+  // The next apply refused the session for good: still named, still undoable.
+  const refused = flat(renderProposal({ ...base, pending: 0, refused: 1 }));
+  assert.match(refused, /Not made as approved - file a new change/);
+  assert.match(refused, /Already taken off your calendar by this change: Easy run 40 min/);
+  assert.match(refused, /data-undo=/);
+  assert.doesNotMatch(refused, /data-apply=/);
+  // No safe undo on this connection: named, and where to undo it instead.
+  const noUndo = flat(renderProposal({ ...base, can_undo: false }));
+  assert.match(noUndo, /Already taken off your calendar/);
+  assert.doesNotMatch(noUndo, /data-undo=|Undo the change puts it back/);
+  assert.match(noUndo, /use Garmin Connect/);
+  // Nothing taken off (the whole group refused up front): no line, no undo.
+  const none = flat(renderProposal({ ...base, pending: 0, refused: 1, taken_off_list: [] }));
+  assert.doesNotMatch(none, /Already taken off|data-undo=/);
+  // A complete swap: no extra line, the card as before.
+  const done = flat(renderProposal({ ...base, status: "applied", pending: 0, workouts: [9001] }));
+  assert.doesNotMatch(done, /Already taken off/);
+  assert.match(done, /Cancel on Garmin/);
+  // Escaped.
+  const esc = flat(renderProposal({ ...base, taken_off_list: [{ title: "<b>x</b>", day: "2026-06-12" }] }));
+  assert.ok(esc.includes("&lt;b&gt;x") && !esc.includes("<b>x"));
+});

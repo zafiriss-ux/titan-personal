@@ -565,11 +565,22 @@ export function renderProposal(p, opts = {}) {
   const blocked = refused > 0 && pending === 0 && !retryOff;
   const partial = p.status === "applied" && (pending > 0 || retryOff > 0);
   const can = opts.canApply !== false;
+  // R1-01A AF-02: entries this proposal already took off while not all of it
+  // is on Garmin (a target changed between the check and its cancellation):
+  // named on their own line, with the undo that puts them back.
+  const offList = (Array.isArray(p.taken_off_list) ? p.taken_off_list : [])
+    .filter(x => x && typeof x === "object");
+  const offOpen = offList.length > 0 && (!applied || refused > 0);
   // R1-01A review J: said on its own line, never lost among the warnings.
   const unsure = (Array.isArray(p.uncertain_days) ? p.uncertain_days : []).filter(Boolean);
   const warn = (unsure.length
     ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unsure.join(", "))}
         may still hold a session - check Garmin Connect.</div>` : "")
+    + (offOpen
+      ? `<div class="note proposal-warn proposal-taken-off">! Already taken off your calendar by this
+          change: ${esc(offList.map(x => `${x.title || "session"} (${x.day || "?"})`).join(", "))} -
+          not everything of this change is on Garmin.${p.can_undo === false ? ""
+            : " Undo the change puts it back."}</div>` : "")
     + heldLines(p)
     + (p.warnings || []).map(w => `<div class="note proposal-warn">! ${esc(w)}</div>`).join("");
   const ids = Array.isArray(p.workouts) ? p.workouts : [];
@@ -589,16 +600,16 @@ export function renderProposal(p, opts = {}) {
   const undo = p.can_undo === false
     ? `<span class="note">To take it off, use Garmin Connect - this app cannot do that safely.</span>`
     : `<button type="button" class="btn btn-quiet" data-undo="${esc(p.id)}"
-               data-arm-label="Sure? ${change ? "Your calendar goes back" : "It comes off the calendar"}"${
+               data-arm-label="Sure? ${change || offOpen ? "Your calendar goes back" : "It comes off the calendar"}"${
                  can ? "" : " disabled"}
                title="Cancel from Garmin Connect; the library copy remains and offline watch state is unknown">
-         ${change ? "Undo the change" : "Cancel on Garmin"}</button>`;
+         ${change || offOpen ? "Undo the change" : "Cancel on Garmin"}</button>`;
   const label = partial && !pending ? "Take the old day off"
     : partial ? `Put the remaining ${esc(pending)} on watch`
     : removing ? "Take it off the watch" : change ? "Put the change on watch" : "Put on Garmin";
   // A change half done - the old day off, the new session not up - can be
   // tried again AND taken back (review: it offered no way back).
-  const tookOff = change && Number(p.taken_off || 0) > 0;
+  const tookOff = (change && Number(p.taken_off || 0) > 0) || offOpen;
   const button = blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
