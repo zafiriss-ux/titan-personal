@@ -606,9 +606,15 @@ def test_r2_02_edit_inside_the_window_is_declined_by_the_conditional(store, toda
     assert after["status"] == "applied" and not after.get("undone_at"), diag
     assert after["replaces"][0].get("restored") is None, diag
     # The request went out inside an effect; its event is never confirmed
-    # (only an operator resolves it), so the day stays named.
+    # (only an operator resolves it).
     assert [e["outcome"] for e in _undo_schedules(store, pid)] == ["unknown"], diag
-    assert day.isoformat() in undo["uncertain_days"], diag
+    # R1-01A R4-AJ-04: the provider's exact False PROVES nothing was put back
+    # (`_scheduled_nothing`): the day is no longer named "may be back" (was:
+    # `day in undo["uncertain_days"]`). The removal stays not established
+    # (RV4-05) - no new undo puts it back, and the proposal stays applied.
+    assert day.isoformat() not in (undo.get("uncertain_days") or []), diag
+    assert not plan.read(pid, store).get("put_back_unresolved"), diag
+    assert not plan._removal_established(store, pid, after["replaces"][0]), diag
     assert plan.RESTORE_CLAIM_INDEX not in _claims(store, pid), "a decline proves nothing was written"
 
 

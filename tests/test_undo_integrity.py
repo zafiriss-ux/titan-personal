@@ -206,13 +206,18 @@ def test_p1_01_lost_schedule_answer_is_named_and_its_claim_kept(store, today):
     out = owner_apply(store, fake, p["id"], today=today)
     lost_wid = int(out["items"][1]["workout_id"])
     undo = owner_undo(store, fake, p["id"], today=today)
-    # The two confirmed placements came off; the uncertain one was not touched.
-    assert undo["undone"] == 2 and undo["status"] == "applied", undo
-    assert _on_day(fake, days[0]) == [] and _on_day(fake, days[2]) == []
+    # R1-01A R4-T2 (AJ-06; Owner directive: whole-operation preflight, zero
+    # preventable cancellations): the uncertain session is known before the
+    # first write, so the undo is refused WHOLE - it no longer takes the two
+    # confirmed placements off (was: undone 2, "NOT complete"). Unchanged:
+    # the uncertain one is not touched, its day is named, Garmin Connect is
+    # pointed to, and nothing is terminal.
+    assert not undo.get("undone") and undo["status"] == "applied", undo
+    assert _on_day(fake, days[0]) != [] and _on_day(fake, days[2]) != []
     assert _on_day(fake, days[1]) == [lost_wid]
     assert undo["uncertain_days"] == [days[1].isoformat()], undo
     text = plan.describe_undo(undo)
-    assert "NOT complete" in text and days[1].isoformat() in text and "Garmin Connect" in text
+    assert "nothing was changed" in text and days[1].isoformat() in text and "Garmin Connect" in text
     # Nothing resolved or released: the scheduling claim stays unknown, the
     # writer event stays unknown, and no apply is offered for that day.
     assert _claim_states(store, p["id"])[plan.SCHEDULE_CLAIM_BASE - 1] == "unknown"
@@ -220,7 +225,8 @@ def test_p1_01_lost_schedule_answer_is_named_and_its_claim_kept(store, today):
             if e["operation"] == "schedule"].count("unknown") == 1
     after = plan.read(p["id"], store)
     assert after["status"] == "applied" and not after.get("undone_at")
-    assert plan.pending_of(after, today) == 2, "the two taken off may be applied again; not the third"
+    # R1-01A R4-T2: nothing was taken off, so nothing is pending (was 2).
+    assert plan.pending_of(after, today) == 0, "nothing taken off; the third is not offered"
     # A second undo neither touches the day nor calls it done.
     again = owner_undo(store, fake, p["id"], today=today)
     assert again.get("status") != "undone" and days[1].isoformat() in again.get("error", ""), again
@@ -254,7 +260,10 @@ def test_p1_01_undo_after_uncertain_upload_is_not_terminal(store, today):
 
     undo = owner_undo(store, fake, p["id"], today=today)
     after = plan.read(p["id"], store)
-    assert undo["undone"] == 1 and _on_day(fake, days[0]) == [], undo
+    # R1-01A R4-T2 (AJ-06; whole-operation preflight): the unknown upload is
+    # known before the first write, so the undo is refused whole - the
+    # confirmed session is no longer taken off (was: undone 1).
+    assert not undo.get("undone") and _on_day(fake, days[0]) != [], undo
     assert undo["status"] != "undone" and not undo.get("undone_at"), undo
     assert after["status"] == "applied" and not after.get("undone_at"), after
     assert days[1].isoformat() in undo["uncertain_days"], undo
@@ -658,7 +667,8 @@ def test_review_c_web_undo_names_the_uncertain_day_and_is_not_complete(store, to
     text = json.dumps(second)
     assert days[1].isoformat() in text, second
     assert "nothing of this proposal is on the calendar\"" not in text, second
-    assert _on_day(fake, days[1]) == lost and _on_day(fake, days[0]) == []
+    # R1-01A R4-T2 (AJ-06): refused whole - days[0] is no longer taken off.
+    assert _on_day(fake, days[1]) == lost and _on_day(fake, days[0]) != []
     assert plan.read(pid, store)["status"] == "applied"
 
 
@@ -733,10 +743,13 @@ def test_review_e_a_refused_put_back_says_a_new_approval_is_needed(store, today,
 def test_review_j_the_card_and_strip_keep_an_incomplete_undo_in_view(store, today):
     pid, days, fake = _lost_second_of(store, today, 2)
     undo = owner_undo(store, fake, pid, today=today)
-    assert undo["status"] == "applied" and _on_day(fake, days[0]) == [], undo
+    # R1-01A R4-T2 (AJ-06): refused whole - the first day is no longer taken
+    # off (was: off, pending 1). The card and the strip keep it in view.
+    assert undo["status"] == "applied" and _on_day(fake, days[0]) != [], undo
+    assert "nothing was changed" in undo["error"], undo
     view = server._proposal_view(plan.read(pid, store))
     assert view["uncertain_days"] == [days[1].isoformat()], view
-    assert view["pending"] == 1, "the day taken off may go on again; the uncertain one not"
+    assert view["pending"] == 0, "nothing was taken off; the uncertain one is not offered"
     assert pid in [p["id"] for p in plan.changes_on_calendar(store)]
     # ...and closed once complete: no uncertain day, nothing in the strip.
     p2 = plan.propose_change(store, [{"action": "add", "day": (today + timedelta(days=5)).isoformat(),

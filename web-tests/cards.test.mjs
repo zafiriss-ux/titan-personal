@@ -815,3 +815,27 @@ test("renderProposal: no On Garmin pill while a day is uncertain (AI-03)", async
   const sure = renderProposal(base, {}).split(/\s+/).join(" ");
   assert.match(sure, /pill pill-ok">On Garmin · workout 900001 · 2026-11-23</);
 });
+
+// R1-01A AJ-03 / Codex T5 + T4: the server's ONE classification. A session
+// whose upload or scheduling outcome is unknown (`unknown`, not `pending`)
+// is never offered as "Put the remaining N on watch" and never counted on
+// Garmin; the card says so even without an uncertain day (an upload).
+test("renderProposal: an unknown outcome is never offered or counted (T5/T4)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const base = { id: "p-20261121-170000-ab12", status: "applied", days: 1, pending: 0,
+    refused: 0, workouts: [900001], day: "2026-11-23", preview: "…", warnings: [],
+    unknown: 1, placed: 0, item_states: ["unknown remote outcome"] };
+  const sched = renderProposal({ ...base, uncertain_days: ["2026-11-23"] }, {})
+    .split(/\s+/).join(" ");
+  assert.doesNotMatch(sched, /data-apply=|Put the remaining|pill-ok/);
+  assert.match(sched, /Unclear on Garmin · check 2026-11-23/);
+  const upload = renderProposal({ ...base, workouts: [] }, {}).split(/\s+/).join(" ");
+  assert.doesNotMatch(upload, /data-apply=|Put the remaining|pill-ok|On Garmin ·/);
+  assert.match(upload, /pill pill-warn">Unclear on Garmin</);
+  assert.match(upload, /Not complete: 1 session\(s\) have no settled answer from Garmin/);
+  // A week: 1 placed, 1 unknown, 1 pending - "1 of 3 on Garmin", 1 offered.
+  const week = renderProposal({ ...base, days: 3, pending: 1, placed: 1, unknown: 1,
+    workouts: [900001, 900002] }, {}).split(/\s+/).join(" ");
+  assert.match(week, /1 of 3 on Garmin/);
+  assert.match(week, /Put the remaining 1 on watch/);
+});

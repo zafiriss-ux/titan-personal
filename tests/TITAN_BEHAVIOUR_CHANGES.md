@@ -997,3 +997,228 @@ mutants (`mutants_ai.py`, 20 plus BASE, several places per mutant allowed).
   "unclear" pill branch disabled - killed by the AI-03 web test (158 pass,
   1 fail).
 - No mutant survives.
+
+## Final audit of 3a55300 (2026-11-21): AJ-01 .. AJ-08, with the Codex diagnostic T1 .. T5
+
+Internal independent audit of `3a55300` (`AUDIT-3a55300.md`): one P1, two
+P2, five P3, gate FAIL. Folded into the same round: the Owner's external
+Codex diagnostic of `3a55300` (T1 .. T5; T1 raised to P1; T4 approved by the
+Owner on 2026-11-21, Option A). Scope kept as directed: no new table, no
+new column, no new persisted state, no second state authority, no
+reconciliation subsystem. The auditor's and Codex's scenarios are kept as
+tests that require the safe behaviour (`tests/test_r4_aj_final_audit.py`;
+fresh-process SIGKILL / `os._exit` tests in `tests/test_r4_aj_sigkill.py`;
+AJ-01 reachability in `tests/test_r4_aj01_unresolved.py`; T4 in
+`tests/test_r4_t4_upload_hint.py`; the card in `web-tests/cards.test.mjs`).
+
+**AJ-01 / T3 is UNRESOLVED.** It is NOT fixed. Owner decision 2026-11-21:
+Option A - left open, disclosed and bounded (Option B, a durable row, and
+Option C, changing the reproduction, not authorized). See "AJ-01 / T3:
+UNRESOLVED" below for the evidence the decision requires.
+
+### T <-> AJ map
+
+| Codex | AJ | Severity | Disposition |
+|---|---|---|---|
+| T1 | AJ-02 | P1 (raised from P3) | FIXED |
+| T2 | AJ-06 | P1 | FIXED |
+| T3 | AJ-01 | P2 | **UNRESOLVED** (Owner: Option A, open, disclosed, bounded) |
+| T4 | - | (Owner decision) | FIXED, Option A |
+| T5 | AJ-03 | P2 | FIXED (per-effect facts, one derived classification) |
+| - | AJ-04, AJ-05, AJ-07, AJ-08 | P3 | FIXED / documented (below) |
+
+### Two durable writes that must agree: the corrected table
+
+The AI table (above, rows 1-19) stands, with these corrections and
+additions. Re-checked for `plan.py`, `store.py`, `write_guard.py`, `cli.py`,
+`profile.py` and the web routes; every file write goes through
+`paths.write_authority_json` (temp file + `os.replace`, one atomic write
+per file) except the writer anchor (`write_guard`, also `os.replace`).
+Method per operation: (A) at the first possibly irreversible effect, were
+all known prerequisites satisfied; (B) after an interruption, what does the
+next decision permit.
+
+| # | Where | First write -> second write | A kill between leaves | Readers | Verdict |
+|---|---|---|---|---|---|
+| 3 (corrected, T1) | `write_guard.controlled` | the effect(s) -> grant `used` (in `finally`) | **was:** a grant still `ready` after a dead run; the SAME approval ran again in a new process and scheduled (Codex: `os._exit(78)` after a confirmed upload) | `controlled` | single use NOT kept. **FIXED:** the grant leaves `ready` (existing `state` column -> `used`) in the SAME transaction, under the writer lock, that validates it (owner, action, proposal, revision, epoch, digest) - before the permit is handed out and before the first effect. The run completes its own authorized sequence under its permit; after a restart the old grant continues nothing; a new grant goes only as far as the claims and the ledger allow |
+| 9c (new, T3) | `plan.undo` -> `_finish` | the undo's confirmed effects (ledger) -> ONE file save with outcome and `undone_at`/`status` | **AJ-01/T3, UNRESOLVED:** a complete undo killed at that save reads `applied`, `pending_of` 1; an addition is put back by a fresh owner apply (the R4-03 re-apply `reproduce_replay_race` requires); a change's replacement is held | every reader of the file | **NOT terminal, UNRESOLVED (Owner: Option A).** Changed this round: one save instead of two (a kill can no longer land between the outcome and `undone_at`). Not changed: the completion is not derived from the ledger - without new persisted state it cannot be told apart from the crashed-undo state the reproduction requires to stay re-appliable. Bounded: unreachable with the pinned adapter (no conditional cancellation); a write after it needs a fresh owner grant; no duplicate, no false terminal (evidence below) |
+| 20 (new) | `plan.propose_change` | `_file` (proposal) -> second write adding `filed_by` | a coach's change filed as the athlete's own | `changes_on_calendar`, the strip | wrong label, no calendar effect. FIXED: one write |
+| 21 (new) | `plan._file` | `write_guard.seal` (SQLite) -> proposal file | a seal row with no proposal | none | harmless |
+| 22 (new, T4) | `plan.apply` upload | ledger `upload` unknown -> claim released on a class-name hint | **was:** claim released after `SSLError` when Garmin had created the workout; the next apply uploaded a second one | the next apply | **FIXED:** only a `Denied` releases; any other failure keeps the claim `unknown`, `upload_unknown`, never uploaded again |
+| 23 (T5) | `plan._place` | claim `sending` + ledger `schedule` `unknown` -> (killed) | **was:** `pending_of` 1, "NOT scheduled", the card's "Put the remaining 1 on watch", `doctor` "schedule them" -> a second entry | every surface | **FIXED:** `item_effects` / `_derive_item_evidence` read the claims and the ledger on every reconciled read; `item_state` = unknown remote outcome on every surface; nothing offered, nothing resent |
+| T14 (audit, not a crash; T2) | `plan.undo` | decision -> take-off loop -> "put back only whole" | a confirmed replacement taken off, the replaced session not put back, no later undo can (AJ-06) | a second undo | **NOT fail closed.** FIXED: every per-session decision before the first write; refusal of the whole undo, nothing changed - also when nothing would be put back |
+| 24 (checked) | `profile.write` | profile file -> `chmod` | the right content | - | consistent |
+| 25 (checked) | web `apply_proposal` / `undo_proposal`, CLI `apply` / `undo` / `doctor` | - | - | - | write nothing themselves; every write is inside `plan` / `write_guard`. The web job and card files are not writer state |
+
+Remaining window (T2, by design): an undo whose per-call revalidation fails
+AFTER some take-offs (a cancellation refused or lost at the call) is a
+partial undo: what came off is off, the rest stays `applied`, the day is
+named, and a later undo can complete it (P1-03).
+
+### AJ-01 / T3: UNRESOLVED - the evidence for Option A
+
+The Owner chose Option A on the condition that each point below is shown by
+running code. Each is a test in the gate; none is certified here - the
+final audit checks them independently.
+
+1. **Unreachable with the pinned adapter and the approved Stage 1 paths.**
+   AJ-01 needs an undo whose cancellation Garmin CONFIRMED (an addition),
+   or a confirmed cancellation plus a confirmed put-back (a change). The
+   pinned `garminconnect` has neither `conditional_unschedule_workout` nor
+   `conditional_schedule_workout`, and `garmin.unschedule` /
+   `garmin.restore_schedule` - the only two sites that write either - refuse
+   such a client before the write guard records anything.
+   `test_r4_aj01_unresolved::test_aj01_unresolved_pinned_adapter_an_undo_never_confirms_a_cancellation[addition,change_filed_now,change_applied_earlier]`
+   runs the undo against the pinned adapter: addition refused before any
+   remote call; a change refused when filed (`ValueError`, "no safe way to
+   take a calendar entry off"); a change applied earlier under a capable
+   adapter and undone with the pinned one: refused before any remote call.
+   No cancellation, no put-back, no new `unschedule` event, never `undone`.
+   `::test_aj01_unresolved_the_write_sites_refuse_a_pinned_client_before_any_record`:
+   both write sites, the real class, no calendar read, ledger unchanged.
+2. **The window cannot lead to an unsafe duplicate, a false terminal
+   completion or an unauthorized replay.** Reached only through a capable
+   test double: `test_r4_aj_sigkill::test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate[addition,change]`
+   (real SIGKILL at the terminal save, fresh process): not `undone`, no
+   `undone_at`; the dead undo's grant is `used` - reused as an undo and as
+   an apply it writes nothing, and an apply with no grant writes nothing;
+   only a FRESH owner grant writes again (T1). Addition: the fresh apply
+   puts the session back exactly once (one scheduling, no upload) - the
+   limitation; a fresh undo takes that one off and closes. Change: the fresh
+   apply and a fresh undo write nothing (replacement held, the old session
+   alone on its day). In-process, both kinds:
+   `test_r4_aj_final_audit::test_aj01_unresolved_a_complete_undo_killed_at_its_save_is_not_terminal[addition,change]`.
+   Killed AFTER the save: terminal -
+   `test_r4_aj_sigkill::test_t3_complete_undo_interrupted_after_its_terminal_save_stays_terminal[addition,change x exception,sigkill]`.
+3. **Called UNRESOLVED** here, in `docs/WRITER_CONTRACTS.md` (AJ-01) and in
+   the `tests/TITAN_TEST_INVENTORY.txt` header.
+4. **Guard.** `test_r4_aj01_unresolved::test_aj01_unresolved_guard_the_pinned_adapter_has_no_capability_that_reaches_it`
+   loads the production `adapter_class` (not the suite's patched one) and
+   fails, with "reopen AJ-01 ... BEFORE relying on this capability", the
+   moment the pinned class, or an instance of it, gains a conditional
+   cancellation or a conditional scheduling, or `can_cancel_safely` /
+   `can_restore_safely` turn true. `::test_aj01_unresolved_guard_fires_when_the_adapter_gains_a_cancellation`
+   proves the guard fires.
+5. **Surfaces.** No test name calls it fixed (`test_aj01_unresolved_*`).
+   What the surfaces say IN the window (capable double only), pinned as it
+   is by the window test: the proposal reads `applied`; `describe_result`
+   "Still NOT on Garmin: 1 session(s) - apply this proposal again" (addition);
+   the API view `pending` 1; `doctor` "1 applied only in part -> apply them
+   again". None says "undone"; none says that an undo took the session off.
+   **Not shown:** that no surface hides the limitation in that window - they
+   describe it as a partly applied proposal. With the pinned adapter the
+   window is never entered (1, 4), so no surface ever shows it there.
+
+### T1: the crash boundaries
+
+| Boundary | Test | Result |
+|---|---|---|
+| (A) killed after the grant is consumed, before the first provider call | `test_r4_aj_sigkill::test_t1_a_killed_after_the_grant_is_consumed_before_any_provider_call[claimed,sending x sigkill,exit78]` | the same grant: zero effects (`used`). A fresh grant at once: zero effects (the dead claim holds the session). After `CLAIM_STALE_MINUTES`: `claimed` (no request could have left) - one upload, one scheduling; `sending` (the request may have left) - the claim turns `unknown`, zero effects, never a duplicate |
+| (B) killed after a confirmed upload (SIGKILL / `os._exit(78)`) | `test_t1_a_dead_apply_leaves_no_reusable_grant_and_a_fresh_grant_continues[sigkill,exit78]`, `test_aj02_k2_sigkill_inside_apply_leaves_no_reusable_approval` | the same grant: zero additional effects; a fresh grant schedules the uploaded workout, no second upload. Late-consume mutant (`T1-late-consume`): killed by (B) |
+| (C) control with open unknowns | `test_t1_c_a_fresh_grant_with_an_open_unknown_continues_only_safely` | three sessions: 1 complete, 2 scheduling filed and killed (unknown), 3 not started. The dead grant: zero. A fresh grant: session 3 uploaded and scheduled once; session 1 untouched; session 2's scheduling never re-sent, its claim stays `sending`, its ledger event `unknown` |
+
+### Policy upgrade on a historical database
+
+`test_r4_aj_final_audit::test_policy_upgrade_on_a_historical_db_is_refused_while_an_effect_is_unresolved[unknown_scheduling,clean]`:
+a database written under the previous policy digest, then this commit's
+code. With an unresolved effect (a scheduling whose answer was lost)
+`accept_policy` is **refused** - "external outcome uncertain; reconciliation
+required before upgrade": policy, sequence and outstanding grants
+untouched, the writer stays disabled ("accepted policy changed"). The gate
+is not bypassed. Clean control: accepted, sequence + 1, every outstanding
+grant `invalidated_by_policy`. Consequence for an existing installation:
+one with an unresolved effect cannot accept this commit's policy until
+the effect is reconciled (the reconciliation tool, unchanged).
+
+### Dispositions
+
+| Id | Severity | Disposition | Change | Tests |
+|---|---|---|---|---|
+| T1 / AJ-02 | P1 | FIXED | `write_guard.controlled`: `UPDATE writer_grants SET state='used' WHERE token=? AND state='ready'` inside the validating transaction, under `lock_for`, before `_permit` is set. The `finally` update stays (idempotent). | `test_aj02_the_grant_is_used_before_the_run_starts`; fresh process: the T1 table above |
+| T2 / AJ-06 | P1 | FIXED | `plan.undo`: every per-session decision (`_left_alone`: past day, not ours, the calendar id holds another workout, moved day, an open cancellation of it, an unresolved earlier cancellation) is made for every session BEFORE the first cancellation; the loop acts on it and never decides again. Any session that cannot be taken off (uncertain, left alone) or an unsettled earlier put-back refuses the WHOLE undo, nothing written - also when nothing would be put back (Owner directive 17:22Z: zero preventable cancellations). Already before the first write, unchanged: `can_cancel_safely`, `restore_refusal` (native decision, check-in), `_placed_after_removal`, moved-on (`_moved_on_by`), `_restore_content_refusal` (content and the conditional scheduling). After the preflight only the per-call write-guard revalidation remains; its failures are reported as partial outcomes. Consequence: an undo with an unknown session (upload or scheduling) is refused until that outcome is settled. | `test_aj06_p08_an_uncertain_session_refuses_the_whole_undo_before_any_write[filed,not-filed]`, `test_aj06_a_lost_record_in_a_two_session_change_refuses_whole`, `test_aj06_a_session_moved_in_connect_refuses_the_whole_undo`, `test_aj06_an_unsettled_earlier_put_back_refuses_the_whole_undo`, `test_aj06_control_a_complete_two_session_undo_still_works`, `test_t2_three_replacements_one_unknown_scheduling_refuses_whole[first,last x filed,not-filed]`, `test_t2_cross_day_move_one_moved_in_connect_refuses_whole`, `test_t2_cross_day_move_confirmed_control_completes`, `test_t2_a_failure_after_the_first_effect_is_partial_then_a_second_undo_completes`, `test_t2_every_left_alone_decision_is_made_before_the_first_write` |
+| T3 / AJ-01 | P2 | **UNRESOLVED** (Owner: Option A) | Row 9c and the evidence above. Changed: one file save carries outcome and `undone_at`; `propose_change` writes `filed_by` in its one save. Not changed: completion is not derived from the ledger (an earlier draft of this round did; it broke `reproduce_replay_race` and 21 other tests and was reverted; a SQLite "undone" row was removed under the no-new-state directive). | `test_aj01_unresolved_a_complete_undo_killed_at_its_save_is_not_terminal[addition,change]`, `test_aj01_the_undone_state_is_written_once`, `test_aj01_an_incomplete_undo_never_reads_terminal`, `test_aj01_a_change_filed_by_the_coach_is_written_once`, `test_r4_aj01_unresolved` (6), `test_r4_aj_sigkill::test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate[addition,change]`, `::test_t3_complete_undo_interrupted_after_its_terminal_save_stays_terminal[addition,change x exception,sigkill]` |
+| T4 | Owner | FIXED (Option A) | `plan.apply` upload call site: only a `write_guard.Denied` (raised by the guard before any request) releases the claim and says "apply again"; any other failure keeps the claim `unknown`, sets `upload_unknown` (classification: unknown remote outcome), never uploads again, and says "it is unclear whether Garmin created it; it is not uploaded again". `_created_nothing` unchanged. | `test_r4_t4_upload_hint::test_t4_codex_created_then_ssl_error_stays_unknown_everywhere`, `::test_t4_real_tls_error_after_the_upload_post_is_never_uploaded_again` (real requests/urllib3 loopback TLS), `::test_t4_control_a_denied_upload_releases_and_a_retry_uploads_once`; `test_writer_response_matrix::test_upload_response_classes[exception-before-send,denied-before-send]`; `test_week_changes::test_a_move_whose_upload_answer_is_unknown_is_not_put_back_on_a_guess`; web `renderProposal: an unknown outcome is never offered or counted (T5/T4)` |
+| T5 / AJ-03 | P2 | FIXED | Per-EFFECT facts, `plan.item_effects` (pure: claims, ordered ledger, record): `upload` confirmed/unknown/none, `schedule` confirmed/unknown/superseded/none, `association` complete/lost/none, `cancelled_by` (proposals whose confirmed cancellation came after the last confirmed scheduling), `dependent` permitted/blocked/unresolved. `_derive_item_evidence` only ADDS the unknown flags from them (fail closed) and carries them as the transient `effects` (never saved). The projection `plan.item_state` (confirmed placed / confirmed refused / unknown remote outcome / safe to continue / terminally complete) feeds `pending_of`, `describe_result`, the API (`pending`, new `unknown`, `placed`, `item_states`, `effects`; `ok` also false while anything is unknown or a day uncertain), the card (no apply offer for an unknown session, "N of M on Garmin" from `placed`, a "no settled answer" line) and `doctor` (`may_be_on_calendar`; an unanswered calendar step is never "an upload ... propose it again"). Option A same-day additions unchanged. | `test_t5_an_upload_killed_in_flight_is_unknown_from_its_claim`, `test_t5_one_item_a_confirmed_upload_and_an_unknown_scheduling` (purity: ledger, claims and file byte-identical; a removed file flag changes nothing), `test_t5_a_placement_superseded_by_another_changes_confirmed_cancellation`, `test_t5_a_killed_scheduling_is_unknown_on_every_surface` (SIGKILL, fresh process), `test_aj03_p06_doctor_never_tells_to_schedule_a_session_that_may_be_on_the_calendar[placed_unrecorded,schedule_unknown]`, `test_aj03_the_ledger_decides_when_the_proposal_file_is_gone[placed_unrecorded,schedule_unknown]`, `test_aj03_control_an_undone_session_is_still_listed_as_without_a_day`; web: `renderProposal: an unknown outcome is never offered or counted (T5/T4)` |
+| AJ-04 | P3 | FIXED | `_declined_put_back`: an undo-side scheduling the provider declined exactly (`_scheduled_nothing`) is not "may be back". The removal stays not established (RV4-05). An apply after it says what happened and writes nothing. | `test_aj04_p02_an_exactly_declined_put_back_is_not_called_unconfirmed`, `test_aj04_a_new_apply_after_the_decline_says_why_it_waits`, `test_r4_review_probes::test_a_declined_restore_keeps_the_replacement_off_on_a_new_apply` |
+| AJ-05 | P3 | FIXED (text) + DOCUMENTED | Only a `Denied` is "still on the calendar"; an entry gone after this change's own unproven cancellation is "may have taken it off", never "remove it yourself" or "not taken off by this app". `write_guard`'s `nothing_sent` for `unschedule` still follows `_created_nothing` (WRITER_CONTRACTS AJ-05). | `test_aj05_p07_a_hint_failed_cancellation_is_never_called_still_there` |
+| AJ-07 | P3 | FIXED | A `placed_unrecorded` day is said as CONFIRMED with the record lost, in every undo text. | `test_aj07_a_lost_record_is_never_called_unconfirmed_in_the_undo`, `test_r4_ai_final_audit::test_ai01_addition_is_told_truthfully` |
+| AJ-08 | P3 | FIXED (test) | No code change. | `test_aj08_moved_on_with_an_empty_record_after_a_movers_lost_put_back` |
+
+### Changed expectations (marked at the change)
+
+Every changed test keeps the safety assertion it was written for.
+
+| Test | Marker | Was | Now | Why |
+|---|---|---|---|---|
+| `test_tools::test_a_claim_is_given_back_when_the_upload_created_nothing` | `R1-01A R4-T4` | `ConnectionError` upload, claim handed back | the failure is a `Denied`; claim handed back, retry goes through (unchanged) | only a `Denied` proves nothing was created; a `ConnectionError` is now unknown (covered by `test_r4_t4_upload_hint`) |
+| `test_tools::test_a_half_applied_week_is_finished_by_applying_it_again` | `R1-01A R4-T4` | `ConnectionError` hiccup | `Denied` hiccup; the missing day picked up, the others not re-uploaded (unchanged) | same |
+| `test_tools::test_an_unschedule_that_happened_is_not_attempted_twice` | `R1-01A R4-T4` | `ConnectionError` first upload | `Denied`; the removal not attempted twice (unchanged) | same |
+| `test_tools::test_a_week_that_stops_in_the_middle_is_not_reported_as_done` | `R1-01A R4-T4` | `ConnectionError` 2nd upload | `Denied`; 3 up, 1 pending, not "verified" (unchanged) | same |
+| `test_tools::test_the_click_reports_a_half_written_week_as_half_written` | `R1-01A R4-T4` | `ConnectionError` | `Denied`; `ok` false, pending 1 (unchanged) | same |
+| `test_tools::test_the_click_answers_502_when_nothing_reached_garmin[every upload refused]` | `R1-01A R4-T4` | `ConnectionError` | `Denied`; 502, retryable (unchanged) | same; an unknown upload is not "nothing reached Garmin" |
+| `test_tools::test_a_partial_write_carries_no_error_field_over_http` | `R1-01A R4-T4` | `ConnectionError` | `Denied`; no `error` field (unchanged) | same |
+| `test_writer_response_matrix::test_upload_response_classes[exception-before-send]` | `R1-01A R4-T4` | `released` | `unknown`, never uploaded again; new row `[denied-before-send]` keeps `released` | a refused connection is a class-name hint, not proof |
+| `test_week_changes::test_a_move_whose_upload_fails_says_the_old_day_is_off_and_can_be_undone` | `R1-01A R4-T4` | `ConnectionRefusedError` | `Denied`; the old day is put back by the undo (unchanged); new variant with the refused connection pins the conservative refusal | same |
+| `test_tools::test_undo_of_a_week_leaves_the_one_session_it_must_and_takes_off_the_rest[not ours,calendar id reused]` | `R1-01A R4-T2` | the other three taken off | refused whole, nothing taken off; the guarded session stays, its reason said (unchanged). `[unschedule refused]` (revalidation at the call) unchanged | AJ-06 whole preflight, also without a put-back |
+| `test_undo_integrity::test_p1_01_lost_schedule_answer_is_named_and_its_claim_kept` | `R1-01A R4-T2` | undone 2, pending 2 | refused whole, undone 0, pending 0; the uncertain day named, claim and event kept unknown, never terminal (unchanged) | same |
+| `test_undo_integrity::test_p1_01_undo_after_uncertain_upload_is_not_terminal` | `R1-01A R4-T2` | undone 1 | refused whole; not terminal, day named, "NOT complete", claim kept (unchanged) | same |
+| `test_undo_integrity::test_review_c_web_undo_names_the_uncertain_day_and_is_not_complete` | `R1-01A R4-T2` | day 1 taken off | day 1 stays; `complete` false, the day named, "NOT complete" (unchanged) | same |
+| `test_undo_integrity::test_review_j_the_card_and_strip_keep_an_incomplete_undo_in_view` | `R1-01A R4-T2` | first day off, pending 1 | refused whole, pending 0; the uncertain day in view and in the strip (unchanged) | same |
+| `test_adversarial_review::test_j2_card_render_after_uncertain_undo` | `R1-01A R4-T2` | pending 3 | pending 0; never undone, the uncertain day named (unchanged) | same: the 3 others are no longer taken off, so the card has nothing to put back |
+| `test_r4_ai_final_audit::test_ai01_addition_is_told_truthfully` | `R1-01A R4-AJ-07` | (as in the AJ-07 row) | | AJ-07 |
+| `test_receipt_and_content::test_r2_02_...` | `R1-01A R4-AJ-04` | (as in the AJ-04 row) | | AJ-04 |
+
+Not changed, though they failed during the round:
+- `test_r4_ah_final_audit::test_ah01_an_undo_never_takes_its_own_session_off_while_another_cancellation_is_open`
+  failed on its text only: the open foreign cancellation is now decided in
+  the preflight, and its reason said "another change's cancellation of it
+  has no confirmed outcome - it is not taken off" instead of the loop's
+  "unclear whether it came off". The reason now begins "unclear whether it
+  came off" (true: that cancellation's outcome is unknown); the test passes
+  unchanged. The cancellation was never sent either way.
+- `test_adversarial_review::test_c_web_undo_route_says_nothing_is_on_the_calendar_while_a_day_is_uncertain`,
+  `test_undo_integrity::test_review_c_...` (first half): the whole refusal
+  says "this undo is NOT complete" (it is not), so their text holds.
+- `reproduce_replay_race` and the 21 other tests the reverted
+  ledger-derived T3 broke: pass unchanged.
+
+### Mutation (scratch copies of the tree; never in the repository)
+
+Runner: each mutant applied to a copy of the tree, then `pytest -x` over
+`test_r4_aj_final_audit`, `test_r4_aj_sigkill`, `test_r4_aj01_unresolved`,
+`test_r4_t4_upload_hint`, `test_adversarial_review`, the AI/AH/AG/AF
+round files, both reproductions, `test_cancellation_contract`,
+`test_same_day_dependency`, `test_r3_*`, `test_final_review_probes`,
+`test_tools`, `test_week_changes`, `test_writer_response_matrix`,
+`test_receipt_and_content`, `test_undo_integrity` (1038 tests unmutated:
+1038 passed). 27 mutants + BASE: all 27 KILLED.
+
+- T1: `T1-late-consume` (the grant used only in `finally`) - killed; run
+  alone against `test_r4_aj_sigkill` it fails all 8 T1 tests: (A) x4, (B)
+  `test_t1_a_dead_apply_...[sigkill,exit78]` and
+  `test_aj02_k2_...`, (C).
+- T2: `T2-only-with-putback` (whole refusal only with a put-back),
+  `T2-no-left-alone`, `T2-loop-ignores-preflight`, `AJ6-no-unsure`,
+  `AJ6-restore-claim` - killed.
+- T3 (what changed): `T3-second-save` (`undone_at` in a second save),
+  `AJ1-filed-by-two-writes` - killed.
+- T4: `T4-hint-release` (`_created_nothing` releases the upload claim
+  again) - killed by `test_t4_codex_created_then_ssl_error_stays_unknown_everywhere`.
+- T5: `T5-sched-unknown-off`, `T5-upload-unknown-off`, `T5-superseded-off`,
+  `T5-cancelled-by-order`, `T5-derive-off`, `T5-effects-saved`,
+  `T5-flag-trusted`, `T5-server-ok-ignores-unknown` - killed.
+  `T5-upload-unknown-off` first SURVIVED; it is killed by the then-added
+  `test_t5_an_upload_killed_in_flight_is_unknown_from_its_claim`.
+- AJ-03/04/05/07/08: `AJ3-maybe-off`, `AJ3-confirmed-off`,
+  `AJ3-steps-as-upload`, `AJ4-declined-counts`, `AJ4-no-error`,
+  `AJ5-hint-still-there`, `AJ5-gone-text`, `AJ5-own-lost`,
+  `AJ7-unrec-words`, `MO-putback-any` - killed.
+- JavaScript (separate copy of `cards.js` and `web-tests/`): the card
+  ignores `unknown` (`unknownN = 0`) - killed by "renderProposal: an
+  unknown outcome is never offered or counted (T5/T4)" (159 pass, 1 fail).
+- Removed with the reverted ledger-derived T3 (their code no longer
+  exists): `AJ1-no-mark`, `AJ1-reconcile-mark-off`, `AJ1-pending-undone`,
+  `AJ1-restored-fill-off`, `AJ1-second-write` (replaced by
+  `T3-second-save`), `AJ6-after-loop` / `AJ6-no-left-alone` (replaced by
+  the T2 mutants).
+

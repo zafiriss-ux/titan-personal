@@ -221,6 +221,27 @@ sealed before them cannot execute.
   `tests/test_r4_ai_sigkill.py`; one new test in
   `tests/test_r4_ag_final_audit.py`; changed expectations marked
   `R1-01A R4-AI-nn`, listed in the register; inventory).
+- The commit after `3a55300`: final independent audit of `3a55300`,
+  AJ-01..AJ-08, with the Codex diagnostic T1..T5 (T4 by Owner decision
+  2026-11-21, Option A). AJ-01/T3 is UNRESOLVED by Owner decision (Option
+  A: open, disclosed, bounded; evidence in the register). Changes:
+  `src/runspector/plan.py`: the undo decides every session before its
+  first write (`_left_alone`) and refuses whole, also without a put-back;
+  `_finish` closes a complete undo in one save; `item_effects` (per-effect
+  facts, pure), `_derive_item_evidence`, `item_state` and the counts
+  derived from it; `propose_change` files `filed_by` in its one write; the
+  upload releases only on a `Denied`; `_declined_put_back`; the apply-side
+  cancellation and hold wording; `_unrecorded_words`;
+  `may_be_on_calendar`; `src/runspector/write_guard.py`: the grant is used
+  before the run; `src/runspector/cli.py`: `doctor`;
+  `src/runspector/web/server.py`: the view's
+  `placed`/`unknown`/`item_states`/`effects` and `ok`;
+  `src/runspector/web/static/cards.js`; `web-tests/cards.test.mjs`;
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_aj_final_audit.py`,
+  `tests/test_r4_aj_sigkill.py`, `tests/test_r4_aj01_unresolved.py` and
+  `tests/test_r4_t4_upload_hint.py`; changed expectations marked
+  `R1-01A R4-AJ-nn` / `R1-01A R4-T2` / `R1-01A R4-T4`, listed in the
+  register; inventory.
 
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.

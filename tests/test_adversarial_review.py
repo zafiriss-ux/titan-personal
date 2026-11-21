@@ -480,11 +480,18 @@ def test_j2_card_render_after_uncertain_undo(store, today):
     of that shape (pending 3, one uncertain day, five warnings) is asserted in
     web-tests/cards.test.mjs, "an incomplete undo says which day may still
     hold a session (review J)": "Not complete: <day> ..." before the warnings,
-    beside "Put the remaining 3 on watch"."""
+    beside "Put the remaining 3 on watch". R1-01A R4-T2: that web test keeps
+    its fixture shape; the server no longer produces pending 3 here (the
+    undo is refused whole), it produces pending 0 with the day named."""
     pid, days, undo = _uncertain_package(store, today, n=4)
     view = server._proposal_view(plan.read(pid, store))
     assert view["status"] != "undone", view
-    assert view["pending"] == 3, view                       # what the card offers
+    # R1-01A R4-T2 (AJ-06; whole-operation preflight): the undo is refused
+    # whole before any write, so the three others stay on the calendar and
+    # the card offers nothing to put back (was: pending 3 after a partial
+    # undo). Unchanged: never undone, the uncertain day is named.
+    assert "nothing was changed" in undo["error"], undo
+    assert view["pending"] == 0, view                       # what the card offers
     assert view["uncertain_days"] == [days[1].isoformat()], view
     assert json.loads(json.dumps(view)) == view             # what the page receives
 

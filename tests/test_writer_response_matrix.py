@@ -42,7 +42,8 @@ class _Matrix(_Cancel):
     """Per effect, `data["m_<effect>"]` picks the answer: None = the double's
     own; ("answer", v) = acts, then answers v; "raise_before" = refused
     connection, nothing done; "raise_after" = acts, then the answer is lost
-    (read timeout); "decline" (restore only) = exactly False, nothing done."""
+    (read timeout); "decline" (restore only) = exactly False, nothing done;
+    "deny_before" (upload only) = a `write_guard.Denied`, nothing done."""
 
     def _mode(self, effect):
         return self.data.get(f"m_{effect}")
@@ -52,6 +53,10 @@ class _Matrix(_Cancel):
         if m == "raise_before":
             self._n("upload")
             raise ConnectionRefusedError("refused")
+        if m == "deny_before":
+            from runspector import write_guard
+            self._n("upload")
+            raise write_guard.Denied("refused before the request")
         res = super().upload_workout(workout_json)
         if m == "raise_after":
             raise TimeoutError("read timed out")
@@ -115,7 +120,12 @@ UPLOAD = [
     pytest.param(("answer", {"workoutId": True}), "unknown", id="truthy-bool-id"),
     pytest.param(("answer", None), "unknown", id="falsy-None"),
     pytest.param(("answer", {}), "unknown", id="falsy-dict"),
-    pytest.param("raise_before", "released", id="exception-before-send"),
+    # R1-01A R4-T4 (Owner decision 2026-11-21, Option A): a refused
+    # connection is a class-name hint, not proof that nothing was created -
+    # the upload stays unknown and is never sent again (was "released").
+    # The released class is kept, for the one proof there is: a `Denied`.
+    pytest.param("raise_before", "unknown", id="exception-before-send"),
+    pytest.param("deny_before", "released", id="denied-before-send"),
     pytest.param("raise_after", "unknown", id="exception-after-send"),
 ]
 
@@ -139,7 +149,8 @@ def test_upload_response_classes(store, today, mode, claim):
     it = plan.read(pid, store)["items"][0]
     assert _ops(store, pid, "upload") == ["unknown"]
     # The double stored it unless the connection was refused before sending.
-    assert _library(fake) == (0 if mode == "raise_before" else 1)
+    nothing = mode in ("raise_before", "deny_before")
+    assert _library(fake) == (0 if nothing else 1)
     # Prohibited: no schedule and no push after an upload without a receipt.
     assert _calls(fake, "schedule") == 0 and _calls(fake, "push") == 0, out
     if claim == "released":
@@ -153,7 +164,8 @@ def test_upload_response_classes(store, today, mode, claim):
         assert not it.get("workout_id")
         fake.data["m_upload"] = None
         owner_apply(store, fake, pid, today=today)             # never uploaded again
-        assert _calls(fake, "upload") == 1 and _library(fake) == 1 and _on_day(fake, day) == []
+        assert _calls(fake, "upload") == 1 and _library(fake) == (0 if nothing else 1) and \
+            _on_day(fake, day) == []
 
 
 def test_upload_crash_after_the_receipt_before_the_save(store, today, monkeypatch):

@@ -148,6 +148,13 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             "preview": p.get("preview") or "",
             "workouts": plan.workouts_of(p),
             "pending": plan.pending_of(p),
+            # R1-01A AJ-03/T5: the same classification for every surface:
+            # confirmed on Garmin, and with an open outcome (never offered).
+            "placed": plan.placed_of(p),
+            "unknown": plan.unknown_of(p),
+            "item_states": plan.item_states(p)[:14],
+            # ...and the per-effect facts behind it (`plan.item_effects`).
+            "effects": [e for e in (p.get("effects") or []) if isinstance(e, dict)][:14],
             # RV4-04: refused (a removal ended NOT_REMOVED) - never offered
             # as an apply; the card says "file a new change".
             "refused": plan.refused_items(p),
@@ -480,7 +487,11 @@ class App:
         # the middle reported itself as done.
         # The same view the page draws a proposal from, so an open panel shows
         # what the apply did - also a day taken off and its undo (round 2).
-        return {"ok": pending == 0 and not plan.retry_of(result) and not unsure, "pending": pending,
+        # R1-01A AJ-03/T5: and nothing of it has an open outcome - an unknown
+        # step is neither confirmed nor safe to repeat, so never "ok".
+        unknown = plan.unknown_of(result)
+        return {"ok": pending == 0 and not plan.retry_of(result) and not unsure and not unknown
+                and not result.get("uncertain_days"), "pending": pending, "unknown": unknown,
                 "error": result.get("error"), "result": plan.describe_result(result),
                 "proposal": {**_proposal_view(result), "workouts": written, "pending": pending}}, 200
 

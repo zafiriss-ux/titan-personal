@@ -438,10 +438,15 @@ def controlled(action):
                     row=_validate(store,p,action,today=today)
                     with store._conn() as c:
                         grant=c.execute('SELECT * FROM writer_grants WHERE token=?',(_hash(authorization),)).fetchone()
-                    if not grant or grant['state']!='ready' or grant['proposal']!=proposal_id or grant['action']!=action \
-                       or grant['principal']!=row['owner'] or grant['revision']!=row['revision'] \
-                       or grant['epoch']!=row['epoch'] or grant['digest']!=_hash(intent(p)):
-                        raise Denied('missing, used, stale or unauthorized effect approval')
+                        if not grant or grant['state']!='ready' or grant['proposal']!=proposal_id or grant['action']!=action \
+                           or grant['principal']!=row['owner'] or grant['revision']!=row['revision'] \
+                           or grant['epoch']!=row['epoch'] or grant['digest']!=_hash(intent(p)):
+                            raise Denied('missing, used, stale or unauthorized effect approval')
+                        # R1-01A AJ-02: consumed in the validating transaction,
+                        # BEFORE the run: a SIGKILL inside the run can no longer
+                        # leave the approval 'ready' for a second use.
+                        c.execute("UPDATE writer_grants SET state='used' WHERE token=? AND state='ready'",
+                                  (_hash(authorization),))
                     ctx=_permit.set(_Permit(store,proposal_id,action,grant,today))
                     try: result=fn(store,client,proposal_id,**kwargs)
                     finally:

@@ -271,8 +271,19 @@ def cmd_doctor(args) -> int:
         # ...but not one the athlete moved or took out on purpose: scheduled
         # again, it would stand in the week twice.
         moved = plan.taken_off_workouts()
-        orphans = [w for w in store_for_plan.own_workouts()
+        # R1-01A AJ-03: nor one Garmin confirmed on a day or may have filed
+        # there (the record lost it, or the answer was lost): scheduled by
+        # hand, it would be a second entry.
+        maybe = plan.may_be_on_calendar(store_for_plan)
+        for p in (plan.read(f.stem, store_for_plan) for f in paths.proposals_dir().glob("p-*.json")):
+            for it in (p or {}).get("items") or []:
+                if (it.get("placed_unrecorded") or it.get("schedule_unknown")) \
+                        and isinstance(it.get("workout_id"), int):
+                    maybe.setdefault(it["workout_id"], str(it.get("day") or ""))
+        unsched = [w for w in store_for_plan.own_workouts()
                    if not w["schedule_id"] and w["workout_id"] not in moved]
+        orphans = [w for w in unsched if w["workout_id"] not in maybe]
+        perhaps = [w for w in unsched if w["workout_id"] in maybe]
     except Exception as exc:  # noqa: BLE001 — a diagnostic never tracebacks
         check(f"proposals unreadable ({type(exc).__name__})", False, fatal=False)
     else:
@@ -287,11 +298,31 @@ def cmd_doctor(args) -> int:
                   "schedule them in Garmin Connect, or propose the session again: "
                   + ", ".join(f"{w['name']} ({w['workout_id']})" for w in orphans[:3]),
                   fatal=False)
-        if unresolved:
-            check(f"{len(unresolved)} upload(s) never gave an answer", False,
+        if perhaps:
+            check(f"{len(perhaps)} uploaded workout(s) may already be on your calendar although "
+                  f"this app has no calendar entry on record for them", False,
+                  "Garmin confirmed them on a day, or did not answer whether it did - look at "
+                  "that day in Garmin Connect; do not schedule them again: "
+                  + ", ".join(f"{w['name']} ({w['workout_id']}, {maybe[w['workout_id']]})"
+                              for w in perhaps[:3]),
+                  fatal=False)
+        # R1-01A AJ-03: only an UPLOAD claim (index >= 0) is "an upload"; a
+        # scheduling, cancellation or put-back claim is a calendar step that
+        # may have happened - never "propose it again".
+        uploads = [u for u in unresolved if int(u["item_index"]) >= 0]
+        steps = [u for u in unresolved if int(u["item_index"]) < 0]
+        if uploads:
+            check(f"{len(uploads)} upload(s) never gave an answer", False,
                   "Garmin may or may not have created these - look in your Garmin library, "
                   "then propose them again if they are missing: "
-                  + ", ".join(f"{u['proposal_id']}#{u['item_index']}" for u in unresolved[:3]),
+                  + ", ".join(f"{u['proposal_id']}#{u['item_index']}" for u in uploads[:3]),
+                  fatal=False)
+        if steps:
+            check(f"{len(steps)} calendar step(s) (a scheduling, a cancellation or a put-back) "
+                  f"never gave an answer", False,
+                  "Garmin may have done them - look at your calendar in Garmin Connect; this "
+                  "app does not send them again, and do not repeat them by hand: "
+                  + ", ".join(f"{u['proposal_id']}#{u['item_index']}" for u in steps[:3]),
                   fatal=False)
 
     # The week planner runs without these - on defaults it lists as assumptions

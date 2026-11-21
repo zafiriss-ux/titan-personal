@@ -211,7 +211,11 @@ def test_ai01_addition_is_told_truthfully(store, today, monkeypatch, crash):
     s2, u = _undo_fresh(store, fake, p["id"], today)
     err = u.get("error") or ""
     assert "nothing of this proposal is on the calendar" not in err, u
-    assert "is confirmed on the calendar" in err and day.isoformat() in err, u
+    # R1-01A R4-AJ-07: said as CONFIRMED with the record lost (was "nothing
+    # of this proposal is confirmed on the calendar; <day> may still hold a
+    # session of it - Garmin did not confirm the outcome").
+    assert "Garmin confirmed a session of this change on that day" in err, u
+    assert day.isoformat() in err and "Garmin did not confirm" not in err, u
     assert "this undo is not complete" in err, u
     assert _on_day(fake, day) == [new] and _calls(fake, "cancel") == 0
     assert plan.read(p["id"], s2)["status"] == "applied"

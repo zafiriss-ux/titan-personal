@@ -416,6 +416,16 @@ def test_an_odd_number_is_refused_with_a_reason(store, today, bad):
 # ── correctness review ───────────────────────────────────────────────────────
 
 class _UploadDown(FakeGarmin):
+    # R1-01A R4-T4 (Owner decision 2026-11-21, Option A): only a `Denied`
+    # proves an upload created nothing. The test is about an upload that
+    # created nothing, so it is refused with one (it was a refused
+    # connection, which is now an UNKNOWN upload: see the variant below).
+    def upload_workout(self, workout_json):
+        from runspector import write_guard
+        raise write_guard.Denied("garmin refused before the request")
+
+
+class _UploadRefusedConnection(FakeGarmin):
     def upload_workout(self, workout_json):
         raise ConnectionRefusedError("garmin refused")
 
@@ -443,6 +453,31 @@ def test_a_move_whose_upload_fails_says_the_old_day_is_off_and_can_be_undone(sto
     out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
     assert code == 200 and out["ok"], out
     assert [s["workoutId"] for s in fake.data["schedule"].values()] == [4016]
+
+
+def test_a_move_whose_upload_answer_is_unknown_is_not_put_back_on_a_guess(store, today,
+                                                                          monkeypatch):
+    """R1-01A R4-T4: the same move, the upload failing with a refused
+    connection - no proof that Garmin created nothing, so the upload is
+    UNKNOWN. The undo does not put Saturday's session back on a guess
+    (`_uncertain_items`, unchanged: an unknown upload makes its day
+    uncertain): nothing is written, the answer says NOT complete and names
+    Friday. Saturday stays empty - said, not hidden."""
+    monday = _the_return_week(store, today)
+    sat, fri = monday + timedelta(days=5), monday + timedelta(days=4)
+    p = plan.propose_change(store, [{"schedule_id": 16, "action": "move", "day": fri.isoformat()}],
+                            today=today)
+    fake = _UploadRefusedConnection(schedule={16: {"workoutId": 4016, "date": sat.isoformat()}})
+    monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
+    app = _app(store)
+    out, code = owner_click(app, "apply", {"proposal_id": p["id"]})
+    assert code == 200 and out["ok"] is False and out["error"], (code, out)
+    assert "unclear whether Garmin created it" in json.dumps(out), out
+    out, code = owner_click(app, "undo", {"proposal_id": p["id"]})
+    assert code == 200 and out["ok"] is False and out["complete"] is False, out
+    assert "NOT complete" in out["result"] and fri.isoformat() in out["result"], out
+    assert fake.data["schedule"] == {} and len(fake.data.get("library", {})) == 0, fake.data
+    assert plan.read(p["id"], store)["status"] != "undone"
 
 
 def test_a_change_made_in_the_strip_stays_there_with_its_undo(store, today, monkeypatch):

@@ -91,7 +91,7 @@ A read-back followed by a plain schedule is not accepted as equivalent.
 |---|---|
 | A. Provider returns | `conditional_schedule_workout(workout_id, day, expected_digest)` answer. |
 | B. Contract allows (fake only) | Exactly `False`: declined, nothing scheduled. A valid `workoutScheduleId`: success. Anything else, including falsy `None`/`{}`/`[]`: unknown. |
-| C. TITAN records / does | Only a `Denied` proves nothing was put back (AI-05): any other exception, a class-name hint such as `SSLError` or a refused connection included, is unknown (below) and is never answered with "nothing was written" or "put it back yourself". Declined: `Denied`, "nothing was written", restore claim released. The decline came back from inside the write, so its `schedule` event stays `unknown`; the removal is then no longer established (R4-01 check 4) and every later undo refuses to put it back. The warning says so: "A new undo will not put it back ... put it back in Garmin Connect yourself" (RV4-05). Only a refusal before the event was recorded (a `Denied` at the guard) keeps "a new undo needs a new approval". Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
+| C. TITAN records / does | Only a `Denied` proves nothing was put back (AI-05): any other exception, a class-name hint such as `SSLError` or a refused connection included, is unknown (below) and is never answered with "nothing was written" or "put it back yourself". Declined: `Denied`, "nothing was written", restore claim released. The decline came back from inside the write, so its `schedule` event stays `unknown`; the removal is then no longer established (R4-01 check 4) and every later undo refuses to put it back. The warning says so: "A new undo will not put it back ... put it back in Garmin Connect yourself" (RV4-05). Since AJ-04 that event is not counted as "may be back" (`_declined_put_back`): no uncertain day, no `put_back_unresolved` for it. Only a refusal before the event was recorded (a `Denied` at the guard) keeps "a new undo needs a new approval". Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
 
 ## Effect `unschedule`
 
@@ -696,6 +696,132 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
     session waits until that event is settled.
   - An upload with an open outcome (`upload_unknown`): never uploaded again;
     the session is not pending.
+
+## Final audit of 3a55300 (AJ-01 .. AJ-08)
+
+- **AJ-06: an undo decides everything before its first write.** What it
+  would take off, what it would put back, and what is uncertain are known
+  before any request. When any session of the change cannot be taken off -
+  its outcome is uncertain (a lost upload or scheduling answer, or
+  `placed_unrecorded`), it is left alone (`_left_alone`: not this app's
+  workout, the calendar id holds another workout, moved in Connect, an open
+  cancellation of it by another change or an earlier one), or an earlier
+  put-back of this change has no settled outcome - the WHOLE undo is refused
+  with nothing written, "this undo is NOT complete". With a put-back at
+  stake: taking the others off would leave a day emptier than the owner
+  approved, and "put back only whole" would then put nothing back, for
+  good. Without one (Owner directive 2026-11-21 17:22Z, zero preventable
+  cancellations): taking only the others off would leave it half undone.
+  Consequence: an undo is refused for as long as one of its sessions has an
+  unknown outcome (no in-app reconciliation, by scope). The take-off loop
+  uses the same precomputed `_left_alone`. A cancellation that fails
+  DURING the loop (the per-call revalidation; not knowable before) keeps
+  the P1-03 rule: a partial undo, nothing put back, a later undo can
+  complete.
+- **AJ-01 / T3: UNRESOLVED (Owner decision 2026-11-21: Option A - left
+  open, disclosed and bounded).** A complete undo (every effect confirmed)
+  whose process dies at its one terminal file save is NOT terminal
+  afterwards: it reads `applied`, `pending_of` 1; a fresh owner apply puts
+  an addition's session back (once), a change's replacement is held. The
+  completion is not derived from the ledger: without new persisted state it
+  cannot be told apart from the crashed-undo state `reproduce_replay_race`
+  requires to stay re-appliable (a ledger-derived version broke it and was
+  reverted). Changed: the undo's ONE file save carries its outcome and
+  `undone_at` (no kill can land between two saves). Bounds, each a test
+  (`tests/TITAN_BEHAVIOUR_CHANGES.md`, "AJ-01 / T3: UNRESOLVED"):
+  - unreachable with the pinned adapter: it has no conditional
+    cancellation and no conditional scheduling, so an undo never gets a
+    confirmed cancellation or put-back (`test_r4_aj01_unresolved`);
+  - a guard test fails, saying AJ-01 must be reopened first, the moment the
+    adapter gains either capability;
+  - in the window (capable test double only): no false terminal state; the
+    dead undo's grant writes nothing as an undo or an apply; nothing is
+    written without a fresh owner grant; no duplicate on the day
+    (`test_r4_aj_sigkill::test_aj01_unresolved_window_...`);
+  - the surfaces in that window describe a partly applied proposal
+    ("apply again", `doctor` "applied only in part"); none says it was
+    undone, and none says an undo took the session off. This is the
+    limitation, disclosed here and in the register.
+- **AJ-02 / T1: an approval is used once.** `write_guard.controlled` moves
+  the grant out of `ready` (its existing `state` column) in the transaction
+  that validates it, under the writer lock, before the permit and before
+  the first effect. The running apply or undo completes its own sequence
+  under that permit; a dead run's grant continues nothing; a new grant goes
+  only as far as the claims and the ledger allow (an uploaded workout is
+  scheduled, never uploaded again; an unknown step is never repeated).
+- **T2: the undo decides everything before its first write.** Per session
+  (`_left_alone`, once, before any cancellation): a past day, not this
+  app's workout, the calendar id holds another workout, moved in Connect,
+  an open cancellation of it. With the checks that were already first
+  (`can_cancel_safely`, `restore_refusal`, `_placed_after_removal`, moved
+  on, `_restore_content_refusal`) and the AJ-06 whole refusal. After that
+  only the write guard's per-call revalidation can stop a step; such a stop
+  is a partial outcome and is reported as one.
+- **T4 (Owner decision 2026-11-21, Option A): an upload is released only on
+  a `Denied`.** Any other failure keeps the upload claim `unknown`, the
+  ledger event `unknown`, the item `upload_unknown`; it is never uploaded
+  again and no text says "apply again" or "NOT uploaded". `_created_nothing`
+  is unchanged.
+- **T5: per-effect facts, one classification for every surface.**
+  `plan.item_effects` (pure; claims, ordered ledger, record - never a file
+  flag): `upload`, `schedule` (incl. `superseded`), `association`,
+  `cancelled_by`, `dependent`. `_derive_item_evidence` only adds the
+  unknown flags from them and carries them as the transient `effects`
+  (never saved). The projection `plan.item_state`: confirmed placed,
+  confirmed refused, unknown remote outcome (blocked pending
+  reconciliation), safe to continue, terminally complete. `pending_of`,
+  `describe_result`, the API (`pending`, `unknown`, `placed`,
+  `item_states`, `ok`), the card and `doctor` read it. `ok` means "the
+  whole proposal is on Garmin": false while anything is unknown or a day
+  is uncertain.
+- **AJ-03: `doctor` never invites a double.** A workout that Garmin
+  confirmed on a day, or may have filed there (`plan.may_be_on_calendar`,
+  from the ledger; and the workouts of `placed_unrecorded` /
+  `schedule_unknown` items), is never "without a day - schedule it": doctor
+  says it may already be on the calendar, names the day, and says not to
+  schedule it again. The ledger decides even when the proposal file is
+  gone. An unanswered scheduling, cancellation or put-back claim is a
+  "calendar step that may have happened - do not repeat it by hand", never
+  an "upload ... propose it again".
+- **AJ-04: an exact decline of a put-back put nothing back.** An undo-side
+  `schedule` event whose failure is `_scheduled_nothing` (a `Denied`: the
+  provider's exact `False`, or raised before the request) is not "may be
+  back on the calendar" (`_declined_put_back`; `_put_back_unresolved`,
+  `_uncertain_sources`). The removal stays not established (RV4-05), so no
+  later undo puts it back and the replacement waits; a new apply says so
+  and returns "not complete", never a quiet success.
+- **AJ-05: the apply-side cancellation and its hints.** Only a `Denied` is
+  "it is still on the calendar". A class-name hint is "Garmin's answer did
+  not prove whether it came off". An entry gone after this change's own
+  unproven cancellation is "this change's earlier cancellation of it, whose
+  answer was lost, may have taken it off" - never "remove it yourself", never
+  "not taken off by this app". **What remains (not changed):** `write_guard`
+  still records such a cancellation `nothing_sent` from `_created_nothing`
+  (the retry of a failed cancellation relies on it, and `_created_nothing`
+  is unchanged by rule). If Garmin did take the entry off: the entry is off,
+  its replacement is not placed (its removal ends `NOT_REMOVED` on the next
+  apply), and the undo has nothing it may put back - the athlete is told to
+  check that day and file a new change. No in-app reconciliation exists (by
+  scope). Pinned by `test_aj05_p07_a_hint_failed_cancellation_is_never_called_still_there`;
+  the auditor's p07 end-state half still fails, by this decision.
+- **AJ-07: one day, one truthful line.** A `placed_unrecorded` session is
+  said as CONFIRMED on its day with the app's record lost, in every undo
+  text - never "Garmin did not confirm the outcome".
+- **AJ-08:** no code change; the `_moved_on_by` record-empty branch is
+  pinned by a test that kills MO-putback-any.
+- **AI-04 list, additions (stuck states, fail closed):**
+  - An exactly declined put-back (AJ-04): the replaced entry stays off, the
+    replacement waits, the proposal stays `applied`, no undo puts it back.
+  - An undo refused whole (AJ-06): nothing changed; it stays refused while
+    the reason stands (an uncertain session never clears in-app).
+  - A policy upgrade with an unresolved effect: `accept_policy` refuses
+    ("external outcome uncertain"); the writer stays disabled until the
+    effect is reconciled (the reconciliation tool, unchanged).
+  - AJ-01 (UNRESOLVED, above): only through a capable adapter.
+  - A hint-failed apply-side cancellation that Garmin performed (AJ-05,
+    above).
+  - An upload with an unknown outcome (T4): never uploaded again; the
+    session is "unknown remote outcome" on every surface.
 
 ## Known limitations found by the R4 review (pre-existing, not changed)
 

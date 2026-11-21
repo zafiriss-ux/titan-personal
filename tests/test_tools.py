@@ -12,7 +12,7 @@ from conftest import (DETAIL, FakeGarmin, make_activity, make_day, make_split, o
                       owner_tool_apply, owner_tool_undo, owner_undo, own_ids,
                       seed_current_evidence, init_writer, owner_click,
                       place_through_the_app)
-from runspector import demo, garmin, sync, tools
+from runspector import demo, garmin, sync, tools, write_guard
 from runspector.models import ScheduledWorkout
 from runspector.store import CLAIM_STALE_MINUTES, Store
 from runspector.tools import _hm
@@ -878,9 +878,13 @@ def test_a_claim_is_given_back_when_the_upload_created_nothing(store, today, mon
     _seed_zones(store, today)
     p = plan.propose(store, "vo2max", distance_km=10, today=today)
 
+    # R1-01A R4-T4 (Owner decision 2026-11-21, Option A): an upload that
+    # "created nothing" is proved only by a `Denied` (it was a
+    # ConnectionError - now an UNKNOWN upload whose claim is kept:
+    # `test_r4_t4_upload_hint`). The claim-back and the retry are unchanged.
     class Down(FakeGarmin):
         def upload_running_workout(self, _w):
-            raise ConnectionError("garmin is down")
+            raise write_guard.Denied("garmin is down: refused before the request")
 
     out = owner_apply(store, Down(), p["id"], today=today)
     assert "upload failed" in out["error"]
@@ -901,7 +905,9 @@ def test_a_half_applied_week_is_finished_by_applying_it_again(store, today, monk
         def upload_running_workout(self, w):
             if len(self.data.get("library", {})) == 2 and not self.data.get("hiccuped"):
                 self.data["hiccuped"] = True
-                raise ConnectionError("hiccup")
+                # R1-01A R4-T4: a `Denied` - the only proof nothing was
+                # created (a ConnectionError is now an unknown upload).
+                raise write_guard.Denied("hiccup: refused before the request")
             return super().upload_running_workout(w)
 
     _seed_zones(store, today)
@@ -1137,7 +1143,9 @@ def test_an_unschedule_that_happened_is_not_attempted_twice(store, today, monkey
         def upload_running_workout(self, w):
             if not self.data.get("tried"):
                 self.data["tried"] = True
-                raise ConnectionError("garmin is down")
+                # R1-01A R4-T4: a `Denied` - the only proof nothing was
+                # created (a ConnectionError is now an unknown upload).
+                raise write_guard.Denied("garmin is down: refused before the request")
             return super().upload_running_workout(w)
 
     _seed_zones(store, today)
@@ -1361,7 +1369,9 @@ def test_a_week_that_stops_in_the_middle_is_not_reported_as_done(store, today, m
         def upload_running_workout(self, w):
             if len(self.data.get("library", {})) == 1 and not self.data.get("failed_once"):
                 self.data["failed_once"] = True
-                raise ConnectionError("garmin is down")
+                # R1-01A R4-T4: a `Denied` - the only proof nothing was
+                # created (a ConnectionError is now an unknown upload).
+                raise write_guard.Denied("garmin is down: refused before the request")
             return super().upload_running_workout(w)
 
     _seed_zones(store, today)
@@ -1384,7 +1394,9 @@ def test_the_click_reports_a_half_written_week_as_half_written(tmp_path, monkeyp
         def upload_running_workout(self, w):
             if len(self.data.get("library", {})) == 1 and not self.data.get("failed_once"):
                 self.data["failed_once"] = True
-                raise ConnectionError("garmin is down")
+                # R1-01A R4-T4: a `Denied` - the only proof nothing was
+                # created (a ConnectionError is now an unknown upload).
+                raise write_guard.Denied("garmin is down: refused before the request")
             return super().upload_running_workout(w)
 
     monkeypatch.setenv("RUNSPECTOR_HOME", str(tmp_path))
@@ -1514,9 +1526,11 @@ def test_the_click_answers_502_when_nothing_reached_garmin(tmp_path, monkeypatch
         def login(tokenstore=None):
             raise ConnectionError("garmin is unreachable")
     else:
+        # R1-01A R4-T4: "refused" is a `Denied` - the only proof nothing was
+        # created (a ConnectionError is now an unknown upload, never 502).
         class Down(FakeGarmin):
             def upload_running_workout(self, w):
-                raise ConnectionError("garmin is down")
+                raise write_guard.Denied("garmin is down: refused before the request")
 
         def login(tokenstore=None):
             return Down()
@@ -1539,7 +1553,9 @@ def test_a_partial_write_carries_no_error_field_over_http(tmp_path, monkeypatch,
         def upload_running_workout(self, w):
             if len(self.data.get("library", {})) == 1 and not self.data.get("failed_once"):
                 self.data["failed_once"] = True
-                raise ConnectionError("garmin is down")
+                # R1-01A R4-T4: a `Denied` - the only proof nothing was
+                # created (a ConnectionError is now an unknown upload).
+                raise write_guard.Denied("garmin is down: refused before the request")
             return super().upload_running_workout(w)
 
     app = _web_app(tmp_path, monkeypatch, today)
@@ -2476,7 +2492,10 @@ def test_undoing_a_swap_whose_removal_failed_does_not_put_the_entry_on_twice(sto
 def test_undo_of_a_week_leaves_the_one_session_it_must_and_takes_off_the_rest(store, today,
                                                                              trouble, said):
     """Each guard of `undo` on the FIRST session of four: that one stays on
-    the calendar with a reason, the other three come off."""
+    the calendar with a reason. R1-01A R4-T2: when the guard is decided
+    before any write (not ours, calendar id reused) the undo is refused
+    whole; a refused cancellation (decided at the call) leaves a partial
+    undo - the other three come off."""
     import sqlite3
 
     from runspector import plan
@@ -2508,9 +2527,20 @@ def test_undo_of_a_week_leaves_the_one_session_it_must_and_takes_off_the_rest(st
         fake.unschedule_workout = refuse_the_first
 
     out = owner_undo(store, fake, p["id"], today=today)
-    assert set(fake.data["schedule"]) == {sids[0]}, trouble
-    assert out["undone"] == 3
-    assert said in " ".join(out["warnings"])
+    if trouble == "unschedule refused":
+        # Effect-time revalidation (the cancellation itself): a partial outcome.
+        assert set(fake.data["schedule"]) == {sids[0]}, trouble
+        assert out["undone"] == 3
+        assert said in " ".join(out["warnings"])
+    else:
+        # R1-01A R4-T2 (AJ-06; Owner directive: whole-operation preflight,
+        # zero preventable cancellations): a guard that is decided before the
+        # first write refuses the WHOLE undo - it no longer takes the other
+        # three off. Unchanged: that session stays on the calendar, with its
+        # reason said.
+        assert set(fake.data["schedule"]) == set(sids), trouble
+        assert out.get("undone", 0) == 0, out
+        assert said in str(out.get("error")) and "nothing was changed" in out["error"], out
 
 
 def test_undo_a_day_later_does_not_put_back_a_session_whose_day_has_passed(store, today):

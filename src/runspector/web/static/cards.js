@@ -573,9 +573,16 @@ export function renderProposal(p, opts = {}) {
   const offOpen = offList.length > 0 && (!applied || refused > 0);
   // R1-01A review J: said on its own line, never lost among the warnings.
   const unsure = (Array.isArray(p.uncertain_days) ? p.uncertain_days : []).filter(Boolean);
+  // R1-01A AJ-03/T5: sessions whose outcome Garmin did not settle (the
+  // server's one classification) - never counted missing, never offered.
+  const unknownN = Number(p.unknown || 0);
   const warn = (unsure.length
     ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unsure.join(", "))}
-        may still hold a session - check Garmin Connect.</div>` : "")
+        may still hold a session - check Garmin Connect.</div>`
+    : unknownN
+    ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unknownN)}
+        session(s) have no settled answer from Garmin - check Garmin Connect; they are not sent
+        again.</div>` : "")
     + (offOpen
       ? `<div class="note proposal-warn proposal-taken-off">! Already taken off your calendar by this
           change: ${esc(offList.map(x => `${x.title || "session"} (${x.day || "?"})`).join(", "))} -
@@ -613,11 +620,12 @@ export function renderProposal(p, opts = {}) {
   const button = blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
-    : applied && unsure.length
+    : applied && (unsure.length || unknownN)
     // R1-01A AI-03: no green "On Garmin" while Garmin did not confirm where a
     // session is (a scheduling, a cancellation or a put-back with an open
     // outcome) - the line above names the day.
-    ? `<span class="pill pill-warn">Unclear on Garmin · check ${esc(unsure.join(", "))}</span>
+    ? `<span class="pill pill-warn">Unclear on Garmin${unsure.length
+        ? ` · check ${esc(unsure.join(", "))}` : ""}</span>
        ${undo}`
     : applied
     ? `<span class="pill pill-ok">${change ? "Changed on Garmin" : `On Garmin${ids.length > 1
@@ -662,7 +670,8 @@ export function renderProposal(p, opts = {}) {
   return `<div class="card-proposal" data-proposal="${esc(p.id)}">
     <div class="subhead">${byCoach ? "The coach's change, from your words" : change ? "Your change" : week ? `Proposed week · ${esc(p.days)} sessions`
       : "Proposed session"}${p.day && !change ? ` · ${esc(p.day)}` : ""}${
-      partial ? ` · ${esc(Number(p.days || 1) - pending)} of ${esc(p.days)} on Garmin` : ""}</div>
+      partial ? ` · ${esc(p.placed != null ? Number(p.placed)
+        : Number(p.days || 1) - pending)} of ${esc(p.days)} on Garmin` : ""}</div>
     ${change && Array.isArray(p.lines) && p.lines.length
       ? `<ul class="change-lines">${p.lines.map(l => `<li>${esc(l)}</li>`).join("")}</ul>
          <details class="card-more"><summary>What goes to Garmin</summary><pre class="proposal-steps">${
