@@ -613,6 +613,12 @@ export function renderProposal(p, opts = {}) {
   const button = blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
+    : applied && unsure.length
+    // R1-01A AI-03: no green "On Garmin" while Garmin did not confirm where a
+    // session is (a scheduling, a cancellation or a put-back with an open
+    // outcome) - the line above names the day.
+    ? `<span class="pill pill-warn">Unclear on Garmin · check ${esc(unsure.join(", "))}</span>
+       ${undo}`
     : applied
     ? `<span class="pill pill-ok">${change ? "Changed on Garmin" : `On Garmin${ids.length > 1
         ? ` · ${ids.length} workouts` : ids.length ? ` · workout ${esc(ids[0])}` : ""}${

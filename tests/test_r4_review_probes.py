@@ -386,16 +386,19 @@ def test_pr6_receipt_then_crash_never_duplicates_and_is_never_undone(store, toda
     fake = _Cancel()
     day, w1, sid1 = _place(store, today, fake, 2)
     b = _add(store, today, day + timedelta(days=1))
-    real = store.record_proposal_item
+    # R1-01A R4-AI-01: the claim and the record are one call now
+    # (`record_claimed_workout`, one transaction); the crash is put in place
+    # of it - the same point, after the receipt (was `record_proposal_item`).
+    real = store.record_claimed_workout
 
-    def die(pid, idx, wid):
+    def die(pid, idx, wid, **kw):
         if pid == b["id"] and idx == CLAIM:
             raise _Crash()
-        return real(pid, idx, wid)
-    monkeypatch.setattr(store, "record_proposal_item", die)
+        return real(pid, idx, wid, **kw)
+    monkeypatch.setattr(store, "record_claimed_workout", die)
     with pytest.raises(_Crash):
         owner_apply(store, fake, b["id"], today=today)
-    monkeypatch.setattr(store, "record_proposal_item", real)
+    monkeypatch.setattr(store, "record_claimed_workout", real)
     bday = day + timedelta(days=1)
     assert [e["outcome"] for e in _events(store, b["id"], "schedule")] == ["confirmed"]
     fake.data["calls"] = {}

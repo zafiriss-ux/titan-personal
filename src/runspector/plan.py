@@ -720,6 +720,14 @@ def _reconcile(store: Store, p: dict) -> dict:
     if p.get("id"):
         _replay_confirmed_cancellations(store, p)
         _refresh_foreign_undoable(store, p)
+        # R1-01A AI-01: recomputed on every reconciled read, never trusted
+        # from the file - a confirmed placement the app's record lost.
+        lost = _placed_unrecorded(store, p)
+        for idx, it in enumerate(p["items"]):
+            if idx in lost:
+                it["placed_unrecorded"] = True
+            else:
+                it.pop("placed_unrecorded", None)
     if p.get("undone_at"):
         # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
         # or entries say afterwards makes the proposal executable again.
@@ -2457,8 +2465,9 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
             warnings.append(f"{day} \"{spec.name}\" NOT uploaded: {type(exc).__name__}: {exc} - "
                             f"{note}")
             continue
-        store.record_proposal_item(proposal_id, idx, wid)
-        store.record_workout(wid, name=spec.name, kind=spec.kind, spec_json=json.dumps(it["spec"]))
+        # R1-01A AI-01: the claim and the app's record in ONE transaction.
+        store.record_claimed_workout(proposal_id, idx, wid, name=spec.name, kind=spec.kind,
+                                     spec_json=json.dumps(it["spec"]))
         it["workout_id"] = wid
         p["status"] = "applied"
         # Ours from this moment, whatever follows - saved through the SAME
@@ -2507,6 +2516,13 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     """Give an uploaded session a day, push it, read it back. Shared by the
     first apply and by a resume that found the upload done and the rest not."""
     wid = int(it["workout_id"])
+    if it.get("placed_unrecorded"):
+        # R1-01A AI-01: Garmin confirmed it on the calendar; the app's record
+        # lost the calendar id. Never scheduled a second time.
+        warnings.append(f"{day} \"{spec.name}\": Garmin confirmed it on the calendar, but this "
+                        f"app's record of that entry was lost - it is not sent again; look at "
+                        f"{day} in your Garmin calendar")
+        return
     # Verify before scheduling or requesting device delivery. A library copy
     # with altered executable semantics is never promoted to a calendar entry.
     try:
@@ -2573,10 +2589,18 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     elif sid is None:
         store.mark_proposal_item_unknown(proposal_id, SCHEDULE_CLAIM_BASE - idx)
         it["schedule_unknown"] = True
+    if sid is None:
+        store.record_workout(wid, name=spec.name, kind=spec.kind, spec_json=json.dumps(it["spec"]),
+                             schedule_id=None, scheduled_day=day)
     else:
-        store.record_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx, wid)
-    store.record_workout(wid, name=spec.name, kind=spec.kind, spec_json=json.dumps(it["spec"]),
-                         schedule_id=sid, scheduled_day=day)
+        # R1-01A AI-01: the claim `done` and the calendar id on record in ONE
+        # transaction. As two, a kill between them left a confirmed placement
+        # that no reader saw (claim done, record empty): the undo put the
+        # replaced session back beside it and closed the proposal `undone`.
+        # Killed before the commit, the claim stays `sending` (RV4-08).
+        store.record_claimed_workout(proposal_id, SCHEDULE_CLAIM_BASE - idx, wid, name=spec.name,
+                                     kind=spec.kind, spec_json=json.dumps(it["spec"]),
+                                     schedule_id=sid, scheduled_day=day)
     it["schedule_id"] = sid
     log.info("scheduled workout %s on %s as %s", wid, day, sid)
     try:
@@ -2592,6 +2616,55 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
         problems = [f"could not read the workout back: {type(exc).__name__}: {exc}"]
     it["verified"] = not problems
     warnings.extend(f"MISMATCH on Garmin, {day} \"{spec.name}\": {x}" for x in problems)
+
+
+def _placed_unrecorded(store: Store, p: dict) -> set[int]:
+    """R1-01A AI-01, read-only: indices of the sessions of `p` that Garmin
+    CONFIRMED on the calendar while neither the app's record nor the file
+    holds the calendar id - the state a kill between the scheduling claim's
+    `done` and the record left behind before both went into one transaction
+    (`Store.record_claimed_workout`). Durable evidence, either of:
+
+    - this proposal's CONFIRMED apply-side `schedule` receipt (S, W) for the
+      session's workout W, with no later CONFIRMED `unschedule` of exactly
+      (S, W) by anyone (this undo, another change's cancellation);
+    - the session's scheduling claim `done` for W with no confirmed
+      `unschedule` of W after this proposal's last apply-side scheduling of
+      W (a claim the AF-01 replay has not released yet is not counted).
+
+    Such a session is placed as far as anyone knows: never absent. It is an
+    uncertain day (`_uncertain_items`), never pending, never re-sent, and an
+    undo neither puts a replaced entry back beside it nor closes `undone`."""
+    pid = p.get("id")
+    if not pid:
+        return set()
+    rows = _ledger_rows(store, "operation IN ('schedule','unschedule') AND outcome='confirmed'")
+
+    def ev_int(e, k):
+        try:
+            return int(e["evidence"][k])
+        except (KeyError, TypeError, ValueError):
+            return None
+    out: set[int] = set()
+    for idx, it in enumerate(p.get("items") or []):
+        if it.get("schedule_id"):
+            continue
+        try:
+            wid = int(it.get("workout_id"))
+        except (TypeError, ValueError):
+            continue
+        mine = [e for e in rows if e["operation"] == "schedule" and e["proposal"] == pid
+                and e["action"] == "apply" and ev_int(e, "workout_id") == wid]
+        offs = [e for e in rows if e["operation"] == "unschedule" and ev_int(e, "workout_id") == wid]
+        live = any(ev_int(m, "provider_schedule_id") is not None and not any(
+            o["seq"] > m["seq"] and ev_int(o, "schedule_id") == ev_int(m, "provider_schedule_id")
+            for o in offs) for m in mine)
+        if not live and store.schedule_claim_holder(pid, idx) == ("done", wid):
+            since = max((m["seq"] for m in mine), default=-1)
+            live = not any(o["seq"] > since for o in offs)
+        if live:
+            out.add(idx)
+    return out
 
 
 def _open_scheduling_of(store: Store, workout_id: int) -> bool:
@@ -2684,11 +2757,14 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
         days = _uncertain_days(store, proposal_id, p)
         if days:
             place, off = _uncertain_split(store, proposal_id, p)
+            back_only = _put_back_only_days(store, proposal_id, p)
             said = []
-            if place:
-                said.append(f"{', '.join(place)} may still hold a session of it - Garmin did not "
+            ours = [d for d in place if d not in back_only]
+            if ours:
+                said.append(f"{', '.join(ours)} may still hold a session of it - Garmin did not "
                             f"confirm the outcome. Check Garmin Connect and take it off there if "
                             f"it is")
+            said += [_BACK_WORDS.format(day=d) for d in place if d in back_only]
             if off:
                 said.append(_OFF_WORDS.format(days=", ".join(off)))
             return {**p, "uncertain_days": days, "uncertain_place_days": place,
@@ -2868,7 +2944,9 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # still hold a session. Said plainly; the undo is not complete.
     uncertain_days = _uncertain_days(store, proposal_id, p)
     place_days, off_days = _uncertain_split(store, proposal_id, p)
-    warnings += [f"{d}: may still hold a session of this proposal - Garmin did not confirm the "
+    back_only = _put_back_only_days(store, proposal_id, p)
+    warnings += [_BACK_WORDS.format(day=d) + "; this undo is not complete" if d in back_only else
+                 f"{d}: may still hold a session of this proposal - Garmin did not confirm the "
                  f"outcome. Check that day in Garmin Connect and take it off there if it is; this "
                  f"undo is not complete" for d in place_days]
     warnings += [_OFF_WORDS.format(days=d) + "; this undo is not complete" for d in off_days]
@@ -2940,6 +3018,15 @@ def _moved_on_by(store: Store, proposal_id: str, it: dict) -> list[str]:
     mine.discard(None)
     if not mine:
         return []
+    # R1-01A AI-02: a receipt of W that another change's UNDO put back is
+    # this session again (`_untake` hands it back to this proposal's item):
+    # a later change that cancels THAT receipt moved it on too, and is the
+    # one holding it now - named, not only the first, already undone, mover.
+    mine |= {ev_int(e, "provider_schedule_id") for e in rows
+             if e["proposal"] != proposal_id and e["operation"] == "schedule"
+             and e["action"] == "undo" and e["outcome"] == "confirmed"
+             and ev_int(e, "workout_id") == wid}
+    mine.discard(None)
     off = []
     for e in rows:
         if e["operation"] != "unschedule" or e["action"] != "apply" or e["proposal"] == proposal_id:
@@ -2953,9 +3040,17 @@ def _moved_on_by(store: Store, proposal_id: str, it: dict) -> list[str]:
         off.append(e)
     if not off:
         return []
+    # AI-02: a mover whose own undo put W back (a confirmed undo-side
+    # `schedule` of W by that change after its cancellation) holds it no
+    # more; named only when no other mover is left.
+    def handed_back(e):
+        return any(x["proposal"] == e["proposal"] and x["operation"] == "schedule"
+                   and x["action"] == "undo" and x["outcome"] == "confirmed"
+                   and x["seq"] > e["seq"] and ev_int(x, "workout_id") == wid for x in rows)
+    live = [e for e in off if not handed_back(e)] or off
     by = sorted({f"{e['proposal']} ("
                  + ("cancelled" if e["outcome"] == "confirmed" else "cancellation outcome unknown")
-                 + ")" for e in off})
+                 + ")" for e in live})
     top = max(e["seq"] for e in off)
     later = [e for e in rows if e["operation"] == "schedule" and e["seq"] > top
              and ev_int(e, "workout_id") == wid]
@@ -3180,7 +3275,9 @@ def _uncertain_items(store: Store, proposal_id: str, p: dict) -> list[dict]:
     for idx, it in enumerate(p.get("items") or []):
         if it.get("schedule_id"):
             continue
-        if it.get("schedule_unknown") or it.get("upload_unknown") \
+        # R1-01A AI-01: `placed_unrecorded` (`_placed_unrecorded`, set by
+        # `_reconcile`): confirmed on the calendar, the record lost it.
+        if it.get("schedule_unknown") or it.get("upload_unknown") or it.get("placed_unrecorded") \
                 or idx in claims or (SCHEDULE_CLAIM_BASE - idx) in claims:
             out.append(it)
     return out
@@ -3206,22 +3303,50 @@ def _uncertain_days(store: Store, proposal_id: str, p: dict, *,
     calendar, unseen: uncertain items, uncertain claims and Garmin writes of
     this proposal with no confirmed outcome (`writer_events`). Read-only;
     nothing is resolved or retried (R1-01A audit P1-01)."""
+    # `cancels`: None = every uncertainty; True = only an apply's unsettled
+    # cancellation of a replaced entry; False = everything else (R3 review F3).
+    days = [d for kind, d in _uncertain_sources(store, proposal_id, p)
+            if cancels is None or cancels == (kind == "off")]
+    named = sorted({str(d) for d in days if d})
+    return named + (["a day of this proposal"] if any(not d for d in days) and not named else [])
+
+
+def _uncertain_sources(store: Store, proposal_id: str, p: dict) -> list[tuple[str, str | None]]:
+    """`(kind, day)` behind `_uncertain_days`, read-only. Kinds: "place" (a
+    session of this proposal may be on the day), "off" (an apply's
+    cancellation of a replaced entry is unsettled), "back" (R1-01A AI-05: an
+    undo's put-back of the athlete's OWN earlier session is unsettled - the
+    restore claim, or an undo-side `schedule` with no confirmed outcome)."""
     items, replaces = p.get("items") or [], p.get("replaces") or []
     by_wid = {it.get("workout_id"): it.get("day") for it in items if it.get("workout_id")}
     by_wid.update({r.get("workout_id"): r.get("day") for r in replaces if r.get("workout_id")})
-    # `cancels`: None = every uncertainty; True = only an apply's unsettled
-    # cancellation of a replaced entry; False = everything else (R3 review F3).
-    days = [] if cancels else [it.get("day") for it in _uncertain_items(store, proposal_id, p)]
-    if not cancels:
-        for idx in store.uncertain_claims(proposal_id):
-            if idx in (REPLACES_CLAIM_INDEX, RESTORE_CLAIM_INDEX):
-                days += [r.get("day") for r in replaces]
+    out: list[tuple[str, str | None]] = [("place", it.get("day"))
+                                         for it in _uncertain_items(store, proposal_id, p)]
+    for idx in store.uncertain_claims(proposal_id):
+        if idx == REPLACES_CLAIM_INDEX:
+            out += [("place", r.get("day")) for r in replaces]
+        elif idx == RESTORE_CLAIM_INDEX:
+            out += [("back", r.get("day")) for r in replaces]
     for action, op, ev in _write_guard.uncertain_effects(store, proposal_id):
-        is_off = action == "apply" and op == "unschedule"
-        if cancels is None or cancels == is_off:
-            days.append(ev.get("day") or by_wid.get(ev.get("workout_id")))
-    named = sorted({str(d) for d in days if d})
-    return named + (["a day of this proposal"] if any(not d for d in days) and not named else [])
+        kind = "off" if action == "apply" and op == "unschedule" else \
+            "back" if action == "undo" and op == "schedule" else "place"
+        out.append((kind, ev.get("day") or by_wid.get(ev.get("workout_id"))))
+    return out
+
+
+def _put_back_only_days(store: Store, proposal_id: str, p: dict) -> set[str]:
+    """R1-01A AI-05: days whose ONLY open question of this proposal is the
+    put-back of the athlete's own earlier session - never "a session of this
+    proposal, take it off"."""
+    src = _uncertain_sources(store, proposal_id, p)
+    back = {str(d) for k, d in src if k == "back" and d}
+    return back - {str(d) for k, d in src if k != "back" and d}
+
+
+#: R1-01A AI-05: an unsettled put-back is the athlete's own session.
+_BACK_WORDS = ("{day}: unclear whether your earlier session is back - Garmin did not confirm "
+               "the put-back. Look at that day in Garmin Connect; it is not sent again and it is "
+               "not a session of this change - do not remove it, and do not add it a second time")
 
 
 def _restore_content_refusal(store: Store, client, entries: list[dict],
@@ -3299,7 +3424,14 @@ def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], 
         try:
             sid = garmin.restore_schedule(client, wid, day, expected)
         except Exception as exc:  # noqa: BLE001 — reported, the athlete decides
-            if _created_nothing(exc):
+            # R1-01A AI-05 (as AH-04 for `_place`): only a `Denied` PROVES
+            # nothing was put back - raised before the request, or the
+            # provider's exact False to the conditional scheduling. A
+            # class-name hint is no proof (a TLS error after Garmin filed the
+            # put-back is called `SSLError`): unclear, the restore claim is
+            # kept `unknown`, and the athlete is never told to put it back by
+            # hand (that would be the double).
+            if isinstance(exc, _write_guard.Denied):
                 retry = True
                 # R1-01A review E: retrying is a new undo, and that needs a new
                 # approval - which is refused once the athlete's data changed.
@@ -3321,7 +3453,8 @@ def _restore_replaced(store: Store, client, proposal_id: str, todo: list[dict], 
                 unclear = True
                 r["restored"], r["rev"] = "unknown", int(r.get("rev") or 0) + 1
                 warnings.append(f"unclear whether \"{r.get('title')}\" is back on {r['day']} "
-                                f"({type(exc).__name__}) - look at your Garmin calendar")
+                                f"({type(exc).__name__}) - look at your Garmin calendar; Garmin "
+                                f"may have put it back, so it is not sent again")
             continue
         # Back where it was, so the entry is the swap's target again: a new
         # apply checks it against the calendar and takes it off once more.
@@ -3402,6 +3535,7 @@ def pending_of(p: dict, today: date | None = None) -> int:
     anchor = (today or paths.today()).isoformat()
     return sum(1 for idx, it in enumerate(p.get("items", [])) if not _is_placed(it)
                and not it.get("upload_unknown") and not it.get("schedule_unknown")
+               and not it.get("placed_unrecorded")
                and not it.get("taken_off_by")
                and not _held_by_unclear_restore(p, idx)
                and not _refused(it, p.get("id"), p.get("stuck_by") or ())
@@ -3566,7 +3700,7 @@ def describe_result(p: dict) -> str:
             where = f"scheduled for {it['day']}"
             tail = (", device delivery requested; receipt unknown." if it.get("pushed")
                     else ". Device receipt unknown; Connect calendar only.")
-        elif it.get("schedule_unknown"):
+        elif it.get("schedule_unknown") or it.get("placed_unrecorded"):
             where = (f"in your Garmin library; whether it is on {it['day']} is unclear - look at "
                      f"your Garmin calendar")
             tail = "."

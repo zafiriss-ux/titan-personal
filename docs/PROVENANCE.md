@@ -208,6 +208,20 @@ sealed before them cannot execute.
   copy of the `9cff22b` entry that 883b215 had put into the third-audit
   section by mistake.
 
+- The commit after `e720a7e`: final independent audit of `e720a7e`,
+  AI-01..AI-07 (`src/runspector/store.py`: `record_claimed_workout`, the
+  claim and the record in one transaction; `src/runspector/plan.py`: its
+  use in `_place` and the upload, `_placed_unrecorded` read in
+  `_reconcile`, `_uncertain_items`, `pending_of`, `_place` and
+  `describe_result`; `_restore_replaced` trusts only a `Denied`;
+  `_uncertain_sources` / `_put_back_only_days` and the put-back wording;
+  `_moved_on_by` names the live mover; `src/runspector/web/static/cards.js`:
+  no green pill while a day is uncertain; `web-tests/cards.test.mjs`;
+  `docs/WRITER_CONTRACTS.md`; new `tests/test_r4_ai_final_audit.py` and
+  `tests/test_r4_ai_sigkill.py`; one new test in
+  `tests/test_r4_ag_final_audit.py`; changed expectations marked
+  `R1-01A R4-AI-nn`, listed in the register; inventory).
+
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 

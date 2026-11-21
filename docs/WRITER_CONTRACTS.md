@@ -69,7 +69,7 @@ There are two wrappers on this one operation. They do not share a contract.
 |---|---|
 | A. Provider returns | `client.schedule_workout(workout_id, day)` answer. |
 | B. Contract allows | Success only with a valid `workoutScheduleId`. This proves that an entry was filed. It does not prove that the entry is still there later, or what content it holds. Content is checked separately by `garmin.verify` before scheduling and again after. |
-| C. TITAN records / does | Valid id: event confirmed, schedule claim `done`, item `schedule_id`, then a push request. No valid id: `IncompleteReceipt`, event `unknown`, claim `unknown`, `schedule_unknown`; never scheduled again. Exception: as for upload. |
+| C. TITAN records / does | Valid id: event confirmed; the schedule claim `done` and the app's record of the calendar id in ONE SQLite transaction (`Store.record_claimed_workout`, AI-01); item `schedule_id`; then a push request. No valid id: `IncompleteReceipt`, event `unknown`, claim `unknown`, `schedule_unknown`; never scheduled again. Exception: as for upload. |
 
 ### Conditional restoration: `garmin.restore_schedule` (caller `plan._restore_replaced`, undo only)
 
@@ -91,7 +91,7 @@ A read-back followed by a plain schedule is not accepted as equivalent.
 |---|---|
 | A. Provider returns | `conditional_schedule_workout(workout_id, day, expected_digest)` answer. |
 | B. Contract allows (fake only) | Exactly `False`: declined, nothing scheduled. A valid `workoutScheduleId`: success. Anything else, including falsy `None`/`{}`/`[]`: unknown. |
-| C. TITAN records / does | Declined: `Denied`, "nothing was written", restore claim released. The decline came back from inside the write, so its `schedule` event stays `unknown`; the removal is then no longer established (R4-01 check 4) and every later undo refuses to put it back. The warning says so: "A new undo will not put it back ... put it back in Garmin Connect yourself" (RV4-05). Only a refusal before the event was recorded (a `Denied` at the guard) keeps "a new undo needs a new approval". Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
+| C. TITAN records / does | Only a `Denied` proves nothing was put back (AI-05): any other exception, a class-name hint such as `SSLError` or a refused connection included, is unknown (below) and is never answered with "nothing was written" or "put it back yourself". Declined: `Denied`, "nothing was written", restore claim released. The decline came back from inside the write, so its `schedule` event stays `unknown`; the removal is then no longer established (R4-01 check 4) and every later undo refuses to put it back. The warning says so: "A new undo will not put it back ... put it back in Garmin Connect yourself" (RV4-05). Only a refusal before the event was recorded (a `Denied` at the guard) keeps "a new undo needs a new approval". Unknown: `restored='unknown'`, restore claim `unknown`, never re-sent, and the replacement is held (`plan._held_by_unclear_restore`, `put_back_unresolved`). |
 
 ## Effect `unschedule`
 
@@ -633,6 +633,70 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   first, so the earlier undo works", held across days only; it now holds
   on the same day too.
 
+## Final audit of e720a7e (AI-01 .. AI-07)
+
+- **AI-01: the claim and the record in one transaction.** `_place` wrote the
+  scheduling claim `done` and, in a separate transaction, the app's record
+  of the calendar id. A kill between them left a confirmed placement that no
+  reader saw: `_reconcile` copied the record's empty calendar id onto the
+  item, `_undo_scope` did not count it placed, and the undo put the replaced
+  session back beside it and closed `undone`. Now both go in ONE SQLite
+  transaction (`Store.record_claimed_workout`, the same for the upload claim
+  and its record); a kill inside it rolls the claim back to `sending`
+  (RV4-08). A state the old order left (claim `done`, receipt confirmed, no
+  calendar id on record) is read as placed-or-uncertain by
+  `plan._placed_unrecorded`, recomputed on every reconciled read: this
+  proposal's confirmed apply-side `schedule` receipt with no later confirmed
+  `unschedule` of exactly that receipt, or the scheduling claim `done` with
+  no confirmed `unschedule` of the workout after this proposal's last
+  scheduling of it. Such a session is an uncertain day, never pending, never
+  sent again (`_place` stops), and an undo neither puts a replaced entry back
+  beside it nor closes `undone`. A session taken off by a confirmed
+  cancellation (this undo, or another change that moved it on) is not
+  counted.
+- **AI-05: a put-back's hint is no proof.** `_restore_replaced` treats only a
+  `Denied` as "nothing was written". Any other failure sets
+  `restored='unknown'`, keeps the restore claim `unknown`, and says "look at
+  your Garmin calendar; Garmin may have put it back, so it is not sent
+  again". A day whose only open question is that put-back is worded as the
+  athlete's own earlier session ("do not remove it, and do not add it a
+  second time"), never "a session of this proposal - take it off".
+- **AI-02: the live mover is named.** `_moved_on_by` also counts the receipts
+  that another change's undo put back into this session (a restoration of
+  its workout), so a later change that cancels such a receipt is found; a
+  mover whose own undo handed the session back is named only when no other
+  mover is left. The decision only gets stricter.
+- **AI-03: no "On Garmin" while a day is uncertain.** The card shows an
+  "Unclear on Garmin · check <day>" pill instead of the green one while
+  `uncertain_days` is non-empty.
+- **AI-06 / AI-07:** no code change; each guard is pinned by a test that
+  kills its mutant (AH2-defer, W3-no-day-check).
+- **AI-04: what stays stuck, and what it blocks (fail closed; no in-app
+  reconciliation, by scope).** Every state below lasts until an operator
+  settles it; the app never resends and never guesses.
+  - A scheduling with an open outcome (`schedule` event `unknown` without a
+    `Denied` failure; claim `sending`/`unknown`): the session is never
+    scheduled again (`_open_scheduling_of`), is never pending, its day is
+    named; the proposal is never `undone`; the event holds every OTHER
+    change's put-back on that day (R4-02) and its file is kept by `cleanup`.
+  - A confirmed placement whose record was lost (`placed_unrecorded`, AI-01):
+    the same as above, except that it does not hold another change's day
+    beyond what its confirmed receipt already holds (F-4).
+  - A cancellation with an open outcome by an apply (`cancel_unresolved`):
+    its replacement is not placed on that day while it may still be there;
+    its group is withheld (AH-02); another change's undo that would take the
+    same entry off is refused (`foreign_cancellation_open`, AH-01).
+  - A put-back with an open outcome (`restored='unknown'`, restore claim
+    `unknown`): never sent again, the replacement is held
+    (`_held_by_unclear_restore`), the proposal is never `undone`, and its
+    unknown `schedule` event on that day holds other changes' put-backs.
+  - AF-07 (a confirmed put-back lost before the file): both the mover and
+    the earlier change stay `applied` and both undos refuse.
+  - AH-01: an undo blocked by another change's unknown cancellation of its
+    session waits until that event is settled.
+  - An upload with an open outcome (`upload_unknown`): never uploaded again;
+    the session is not pending.
+
 ## Known limitations found by the R4 review (pre-existing, not changed)
 
 - **AH-06 (P3, documented, not changed).** (a) RV4-09, below. (b) Every
@@ -644,12 +708,14 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   reconciliation exists by scope.
 
 - **RV4-08: a crash after a confirmed schedule receipt.** The process can die
-  after the receipt was confirmed and before `record_proposal_item`. The
-  ownership is then not rebuilt from the confirmed receipt. It fails closed:
-  there is no second scheduling, and the undo never reports `undone` while
-  the entry is there. But the re-apply says "another apply is scheduling it",
-  and the undo says Garmin did not confirm the outcome, although the ledger
-  holds the receipt. Recovering the association from the receipt under the
+  after the receipt was confirmed and before the claim/record transaction
+  (`Store.record_claimed_workout`). The ownership is then not rebuilt from
+  the confirmed receipt. It fails closed: there is no second scheduling, and
+  the undo never reports `undone` while the entry is there. Since AI-01 the
+  session is read as `placed_unrecorded` (`plan._placed_unrecorded`, from
+  the confirmed receipt): the re-apply says Garmin confirmed it and the
+  app's record was lost, not "another apply is scheduling it"; the undo
+  still says the day may hold a session and is not complete. Recovering the association from the receipt under the
   lock is a separate item
   (`tests/test_r4_review_probes.py::test_pr6_receipt_then_crash_never_duplicates_and_is_never_undone`).
 - **AF-07: a confirmed restoration lost before the file.** The process can
@@ -687,7 +753,8 @@ Two cases are decisive by our own construction:
 A misclassified real exception could release a claim for a write that
 happened. This is a known limitation; it is not a verified guarantee. Since
 AH-04 the hints no longer release a SCHEDULING claim (only a `Denied`
-does). They still release an upload claim (a duplicate library workout, not
+does), and since AI-05 they no longer say "nothing was written" for a
+put-back (only a `Denied` does). They still release an upload claim (a duplicate library workout, not
 a calendar entry) and still mark a failed cancellation re-sendable
 (`cancellation_unresolved`): a conditional cancellation sent again cannot
 duplicate an effect. For an UNDO, a hint-classified cancellation by another

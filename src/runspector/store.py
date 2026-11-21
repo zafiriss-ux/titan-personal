@@ -1063,6 +1063,32 @@ class Store:
                 "WHERE proposal_id = ? AND item_index = ?",
                 (int(workout_id), str(proposal_id), int(index)))
 
+    def record_claimed_workout(self, proposal_id: str, index: int, workout_id: int, *,
+                               name: str, kind: str, spec_json: str,
+                               schedule_id: int | None = None,
+                               scheduled_day: date | None = None) -> None:
+        """R1-01A AI-01: `record_proposal_item` (the claim `done` for
+        `workout_id`) AND `record_workout` (the app's record of the workout,
+        with its calendar id when `schedule_id` is given) in ONE SQLite
+        transaction - both or neither. Written as two transactions, a kill
+        between them left the scheduling claim `done` and the confirmed
+        placement with no calendar id on record: the undo did not see the
+        session and put the replaced one back beside it. Same statements,
+        same order, one connection: an exception or a kill before the commit
+        rolls the claim back to the state it had (`sending`, an open
+        question, RV4-08)."""
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE proposal_items SET workout_id = ?, state = 'done' "
+                "WHERE proposal_id = ? AND item_index = ?",
+                (int(workout_id), str(proposal_id), int(index)))
+            conn.execute(
+                "INSERT INTO runcoach_workouts (workout_id, name, kind, spec_json, created_at, "
+                "schedule_id, scheduled_day) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT (workout_id) DO UPDATE SET schedule_id = excluded.schedule_id, "
+                "scheduled_day = excluded.scheduled_day",
+                (int(workout_id), name, kind, spec_json, _now(), schedule_id, _v(scheduled_day)))
+
     def proposal_items(self, proposal_id: str) -> dict[int, int | None]:
         """`{item_index: workout_id or None}` for the proposal's SESSIONS - what
         it really put on Garmin. The database, not the proposal file, is the

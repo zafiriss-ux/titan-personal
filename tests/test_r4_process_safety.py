@@ -211,13 +211,16 @@ def apply_b_die(fault):
     if fault == "filed":
         fake.data["die_after_filing"] = True
     else:
-        real = store.record_proposal_item
+        # R1-01A R4-AI-01: the claim and the record are one call now
+        # (`record_claimed_workout`, one transaction); the kill is put in
+        # place of it - the same point (was `record_proposal_item`).
+        real = store.record_claimed_workout
 
-        def record(pid, idx, wid):
+        def record(pid, idx, wid, **kw):
             if idx <= plan.SCHEDULE_CLAIM_BASE:
                 _die(fake)
-            return real(pid, idx, wid)
-        store.record_proposal_item = record
+            return real(pid, idx, wid, **kw)
+        store.record_claimed_workout = record
     owner_apply(store, fake, _ctx()["b"], today=today)
     os._exit(4)
 

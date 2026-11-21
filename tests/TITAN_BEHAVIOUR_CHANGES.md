@@ -887,3 +887,113 @@ tests and stand.
   - AH5-mine: an item holds a schedule id only after a confirmed placement
     of its workout, first by its own apply; the ledger condition is defence
     in depth.
+
+## Final audit of e720a7e (2026-11-21): AI-01 .. AI-07
+
+Internal independent audit of `e720a7e` (`AUDIT-e720a7e.md`): one P1, one
+P2, five P3, gate FAIL. The auditor's probes are kept as tests that require
+the safe behaviour (`tests/test_r4_ai_final_audit.py`; the real-SIGKILL
+probes in `tests/test_r4_ai_sigkill.py`).
+
+### Two durable writes that must agree, in separate transactions
+
+Listed BEFORE the fix, for `plan.py`, `store.py` and `write_guard.py`. One
+`Store._conn` block is one SQLite transaction; a proposal file and the
+external anchor are separate durable writes. "Kill between" = the process
+dies after the first write is durable and before the second. "Fail closed"
+= every reader treats the state left as "may have happened" (no resend, no
+put-back beside it, never `undone`), or recovers it from the ledger.
+
+| # | Where | First write -> second write | A kill between leaves | Readers | Verdict |
+|---|---|---|---|---|---|
+| 1 | `write_guard.effect` | external anchor (highwater) -> `writer_state.highwater` + `writer_events` INSERT `unknown` (one transaction) | anchor ahead of the database | `_matched_anchor` | fail closed: recovery lock until an operator acts |
+| 2 | `write_guard.effect` | event INSERT `unknown` -> provider call -> outcome UPDATE (`confirmed`, or the `failure` record) | an `unknown` event, with or without a request sent | every ledger reader (`_open_scheduling_of`, `cancellation_unresolved`, `_placed_after_removal`, `_removal_established` (d), `uncertain_effects`) | fail closed: open question, never resent (RV4-06/12) |
+| 3 | `write_guard.controlled` | the effect(s) -> grant `used` | a grant still `ready` after its run | `controlled` | fail closed for the calendar: a re-run of the same approval re-validates revision and digest, and the claims and the ledger stop every second write |
+| 4 | `write_guard.initialize` / `accept_policy` | anchor -> database row | anchor ahead of the database | `_matched_anchor` | fail closed (recovery lock) |
+| 5 | `plan.apply` upload | ledger `upload` confirmed -> claim `done` | claim `sending` | reaper -> `unknown`; `upload_unknown` | fail closed: never uploaded again |
+| 6 | `plan.apply` upload | claim `done` -> `record_workout` (record row) | **was:** a `done` claim with no record row | `_reconcile` fills the item's workout; the next apply's `_place` writes the row | fail closed (nothing on the calendar yet); **now one transaction** (`Store.record_claimed_workout`) |
+| 7 | `plan.apply` upload | record -> proposal file (`_finish`) | file without the workout | `_reconcile` (claims -> item) | recovers |
+| 8 | `plan._place` | ledger `schedule` confirmed -> claim `done` | claim `sending`, receipt confirmed (RV4-08) | `_uncertain_items`, `_open_schedule_claims`, undo P1-01 rule | fail closed |
+| 9 | `plan._place` | claim `done` -> record `schedule_id` | **AI-01:** claim `done`, receipt confirmed, record and file without the calendar id | `_reconcile` copied the empty id; `_undo_scope` did not count it placed; `_uncertain_items` ignored a `done` claim; `_placed_after_removal` ignores own events | **NOT fail closed** (put back beside it, closed `undone`). FIXED: one transaction, plus the reader rule `_placed_unrecorded` |
+| 10 | `plan._place` | ledger `schedule` unknown / failure -> claim `unknown` or released | claim `sending` | as #8; `_open_scheduling_of` (AH-04) | fail closed |
+| 11 | `plan._place` | claim released/`unknown` -> `record_workout(schedule_id=None)` | claim settled, record unchanged (no id) | - | consistent: both say "not placed / unknown" |
+| 12 | `plan._place` | record -> proposal file | file without `schedule_id` | `_reconcile` (record -> item) | recovers |
+| 13 | `plan.apply` cancellation | ledger `unschedule` confirmed -> `set_workout_schedule(None)` -> `_mark_taken_off` (other file) -> own file | each prefix | `_replay_confirmed_cancellations` (R4-03); `_moved_on_by` reads the ledger, not the mark (AG-01) | recovers / fail closed |
+| 14 | REPLACES claim | claim -> cancellations -> file -> release | claim `in_flight`/`sending` | `uncertain_claims` names the days | fail closed |
+| 15 | `plan.undo` loop | ledger `unschedule` confirmed -> record `None` -> release scheduling claim -> file | record `None` with the claim `done` (AF-01) | `_orphaned_schedule_claim` + replay; `_placed_unrecorded` excludes it (confirmed undo cancellation) | recovers |
+| 16 | `plan._restore_replaced` | restore claim `sending` -> ledger `schedule` -> `set_workout_schedule` -> `_untake` (other file) -> REPLACES/RESTORE claim release -> file | restore claim `sending` with the put-back done | `_put_back_unresolved`, `_held_by_unclear_restore`, `_removal_established` (d) | fail closed (AF-07, stuck: AI-04) |
+| 17 | `plan._restore_replaced` failure | ledger `schedule` unknown -> claim released on a hint | **AI-05:** claim released, "nothing was written" while it may be back | `_removal_established` (d) still refuses a resend | safe for the calendar, wrong for the athlete; FIXED: only `Denied` releases |
+| 18 | `plan._rewrite_items` | one proposal file -> the next | some files marked, others not | `_moved_on_by` (ledger), AG-01 | fail closed |
+| 19 | `apply`, `_place`, `_restore_replaced` | `claim_proposal_item` -> `mark_proposal_item_sending` | claim `in_flight`, nothing sent | `reap_stale_claims` deletes it | recovers (nothing was sent: the request goes out only after both) |
+
+### Dispositions
+
+| Id | Severity | Disposition | Change | Tests |
+|---|---|---|---|---|
+| AI-01 | P1 | FIXED | `Store.record_claimed_workout`: the claim `done` and the app's record (with the calendar id for a scheduling) in ONE transaction, used by `_place` and the upload (rows 6 and 9). Reader rule `plan._placed_unrecorded` (computed in `_reconcile` as the transient item flag `placed_unrecorded`): a confirmed apply-side receipt with no later confirmed cancellation of it, or a `done` scheduling claim with no confirmed cancellation after this proposal's last scheduling, while no calendar id is on record. Such a session is an uncertain day (`_uncertain_items`), never pending, never resent (`_place` stops with its own text), and reported unclear by `describe_result`. | `test_ai01_claim_and_record_are_one_transaction`, `test_ai01_upload_claim_and_record_are_one_transaction`, `test_ai01_death_inside_the_placement_transaction_never_restores_beside[swap,change]`, `test_ai01_lost_record_after_a_confirmed_placement_never_restores_beside[swap,change]`, `test_ai01_addition_is_told_truthfully[inside-transaction,lost-record]`, `test_ai01_not_pending_not_sent_again_named_on_the_card[...]`, `test_ai01_control_neighbouring_crash_points[...]`, `test_ai01_reader_rule_counts_no_settled_session`, `test_ai01_a_done_claim_without_any_ledger_receipt_still_counts`; real SIGKILL + fresh process: `test_r4_ai_sigkill::test_ai01_sigkill_after_a_confirmed_scheduling_then_a_fresh_undo[swap,change,addition x inside,lost-record]` (6) |
+| AI-05 | P2 | FIXED | `_restore_replaced`: only a `Denied` is "nothing was written"; any other failure sets `restored='unknown'`, keeps the restore claim `unknown`, never asks the athlete to put it back. A day whose only open question is a put-back is worded as the athlete's own session (`_uncertain_sources`, `_put_back_only_days`, `_BACK_WORDS`), never "take it off". | `test_ai05_put_back_hint_after_filing_is_unclear_never_redo_it_yourself`, `test_ai05_control_an_exact_decline_still_says_nothing_was_written`, `test_writer_response_matrix::test_restore_response_classes[exception-before-send]` |
+| AI-06 | P3 | PINNED | No code change. | `test_ai06_unclear_member_not_re_read_holds_its_group_mate` (kills AH2-defer) |
+| AI-07 | P3 | PINNED | No code change. | `test_r4_ag_final_audit::test_ag04_past_day_target_listed_last_withholds_its_group_mate` (kills W3-no-day-check) |
+| AI-02 | P3 | FIXED | `_moved_on_by` also counts receipts another change's undo put back into this session; a mover whose own undo handed it back is named only when no other is left. The refusal decision is only stricter. | `test_ai02_moved_on_chain_names_the_live_mover[mark-kept,mark-lost]` |
+| AI-03 | P3 | FIXED | `cards.js renderProposal`: "Unclear on Garmin · check <days>" (`pill-warn`) instead of the green pill while `uncertain_days` is non-empty. | `web-tests/cards.test.mjs` "no On Garmin pill while a day is uncertain (AI-03)" |
+| AI-04 | P3 | DOCUMENTED | WRITER_CONTRACTS "Final audit of e720a7e", AI-04: each stuck state and what it blocks. No in-app reconciliation (scope). | - |
+| AH1-fco-super, AH1-mark | (builder "equivalent", contradicted) | PINNED | No code change; the stricter (original) behaviour is pinned. | `test_ah1_fco_super_a_later_confirmation_settles_a_reused_calendar_id`, `test_ah1_mark_refuses_after_a_crash_in_the_movers_untake` |
+
+### Existing expectations changed
+
+Each line is marked in the code with `R1-01A R4-AI-nn`.
+
+- `tests/test_writer_response_matrix.py::test_restore_response_classes[exception-before-send]`
+  (R4-AI-05): a refused connection is a hint, not proof. Was "proven"
+  (claim released, "nothing was written"); now "kept": `restored='unknown'`,
+  restore claim `unknown`, no "nothing was written" and no "yourself" in
+  the text, and a second undo sends no put-back. Stricter.
+- `tests/test_writer_response_matrix.py::test_upload_crash_after_the_receipt_before_the_save`,
+  `::test_schedule_crash_after_the_receipt_before_the_save`,
+  `tests/test_r4_review_probes.py::test_pr6_receipt_then_crash_never_duplicates_and_is_never_undone`
+  and `tests/test_r4_process_safety.py::apply_b_die('receipt')` (used by
+  `test_hardkill_of_a_foreign_placement_holds_the_undo_in_a_fresh_process[receipt]`)
+  (R4-AI-01): the injected crash replaced `Store.record_proposal_item`,
+  which the claim/record write no longer calls; it now replaces
+  `Store.record_claimed_workout`, the same point (after the confirmed
+  receipt, before the claim and the record). Assertions unchanged.
+- No test or assertion was deleted, skipped, xfailed or weakened.
+  `tests/reproduce_dependencies.py` and `tests/reproduce_replay_race.py` are
+  byte-identical.
+
+### Not changed
+
+- Option A, same-day doubles, the conservative undo guard, the earlier
+  corrections, AF-01..AF-07, AG-01..AG-04, AH-01..AH-06, M-3, F-A01,
+  F-A01b, the reconciliation tool and `_created_nothing`. The undo loop's
+  record-then-claim write (row 15) stays two transactions: it is recovered
+  by the AF-01 replay and excluded by `_placed_unrecorded`.
+
+### Mutation (builder, scratch copy of the AI candidate, `PYTHONPATH=<copy>/src`)
+
+Subset: the AH subset plus `test_r4_ai_final_audit.py`,
+`test_r4_ai_sigkill.py`, `test_receipt_and_content.py` and
+`test_undo_integrity.py`, `-x`, offline with the loopback interface up;
+948 tests on the unmutated control (BASE survived, as it must). Builder
+mutants (`mutants_ai.py`, 20 plus BASE, several places per mutant allowed).
+
+- Killed in the first run (18): AI1-split-store (THE WRITE-ORDER MUTANT: the
+  claim committed `done` in its own transaction, then the record - killed by
+  `test_ai01_claim_and_record_are_one_transaction`, and on a separate run of
+  `test_r4_ai_sigkill.py` by the three `-inside` SIGKILL cases),
+  AI1-split-place, AI1-split-upload, AI1-reader-off (also kills all six
+  SIGKILL cases, separate run), AI1-reader-receipt-off,
+  AI1-reader-cancel-ignored (liveness), AI1-uncertain-ignores, AI1-pending,
+  AI1-place-guard, AI1-reconcile-off, AI5-hint, AI5-back-words, AI5-text,
+  AI2-mine-off, AH2-defer (AI-06), W3-no-day-check (AI-07), AH1-fco-super,
+  AH1-mark.
+- Survived, then killed by a test added after the run (2): AI2-handed-back
+  (an undone mover named as well), by the `q["id"] not in err` assertion in
+  `test_ai02_moved_on_chain_names_the_live_mover`; AI1-reader-claim-off (the
+  `done` claim half of the reader rule ignored), by
+  `test_ai01_a_done_claim_without_any_ledger_receipt_still_counts`. Both
+  re-run on the scratch copy: KILLED.
+- AI-03 (JavaScript, separate copy of `cards.js` and `web-tests/`): the
+  "unclear" pill branch disabled - killed by the AI-03 web test (158 pass,
+  1 fail).
+- No mutant survives.

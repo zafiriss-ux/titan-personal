@@ -792,3 +792,26 @@ test("renderProposal: what a swap already took off is named, with the undo (R1-0
   const esc = flat(renderProposal({ ...base, taken_off_list: [{ title: "<b>x</b>", day: "2026-06-12" }] }));
   assert.ok(esc.includes("&lt;b&gt;x") && !esc.includes("<b>x"));
 });
+
+// R1-01A AI-03: a session whose scheduling outcome Garmin did not confirm
+// (AH-04: `schedule_unknown`, not pending; `uncertain_days` names its day)
+// is never shown with the green "On Garmin" pill - an "unclear" pill names
+// the day instead. The confirmed case keeps the green pill (control).
+test("renderProposal: no On Garmin pill while a day is uncertain (AI-03)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const base = { id: "p-20261121-090000-ab12", status: "applied", days: 1, pending: 0,
+    refused: 0, workouts: [900001], day: "2026-11-23", preview: "…", warnings: [] };
+  const unsure = renderProposal({ ...base, uncertain_days: ["2026-11-23"] }, {})
+    .split(/\s+/).join(" ");
+  assert.doesNotMatch(unsure, /pill-ok/);
+  assert.doesNotMatch(unsure, />On Garmin/);
+  assert.match(unsure, /pill pill-warn">Unclear on Garmin · check 2026-11-23</);
+  assert.match(unsure, /Not complete: 2026-11-23 may still hold a session/);
+  assert.match(unsure, /data-undo="p-20261121-090000-ab12"/);
+  assert.doesNotMatch(unsure, /data-apply=/, "nothing to apply: it is not sent again");
+  const change = renderProposal({ ...base, change: true, uncertain_days: ["2026-11-23"] }, {})
+    .split(/\s+/).join(" ");
+  assert.doesNotMatch(change, /pill-ok|Changed on Garmin/);
+  const sure = renderProposal(base, {}).split(/\s+/).join(" ");
+  assert.match(sure, /pill pill-ok">On Garmin · workout 900001 · 2026-11-23</);
+});

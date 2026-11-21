@@ -380,6 +380,26 @@ def test_ag04_past_day_target_withholds_its_group_mate(store, today, monkeypatch
                                                                     out.get("warnings"))
 
 
+def test_ag04_past_day_target_listed_last_withholds_its_group_mate(store, today, monkeypatch):
+    """R1-01A R4-AI-07: the same swap with the past-day entry LAST in
+    `replaces`. AH-03 holds back only the members after one that did not
+    come off, so here the group preflight's past-day check is the one guard:
+    the future entry is never sent a cancellation and stays."""
+    from runspector import paths
+    fake = _Cancel()
+    d1, w1, sid1 = _place(store, today, fake, 1)
+    d3, w3, sid3 = _place(store, today, fake, 3)
+    later = today + timedelta(days=2)
+    monkeypatch.setattr(paths, "today", lambda: later)
+    seed_current_evidence(store, later)
+    _sync_mirror(store, fake, later)
+    swap = plan.propose(store, "easy", duration_min=30, day=d3, today=later, replaces=[sid3, sid1])
+    fake.data["calls"] = {}
+    out = owner_apply(store, fake, swap["id"], today=later)
+    assert _calls(fake, "cancel") == 0 and _on_day(fake, d3) == [w3], (out.get("error"),
+                                                                    out.get("warnings"))
+
+
 def test_ag02_moved_target_withholds_its_group_mate(store, today):
     """The AF-02 preflight compares the day too: a swap replacing two entries,
     the second moved to another day in Connect (mirror synced). The first is

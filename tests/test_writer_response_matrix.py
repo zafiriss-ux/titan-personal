@@ -159,16 +159,19 @@ def test_upload_response_classes(store, today, mode, claim):
 def test_upload_crash_after_the_receipt_before_the_save(store, today, monkeypatch):
     fake = _Matrix()
     day, pid = _session(store, today)
-    real = Store.record_proposal_item
+    # R1-01A R4-AI-01: the claim and the record are one call now
+    # (`record_claimed_workout`, one transaction); the crash is put in place
+    # of it - the same point, after the receipt (was `record_proposal_item`).
+    real = Store.record_claimed_workout
 
-    def die(self, proposal_id, index, workout_id):
+    def die(self, proposal_id, index, workout_id, **kw):
         if index == 0:
             raise _Crash()
-        return real(self, proposal_id, index, workout_id)
-    monkeypatch.setattr(Store, "record_proposal_item", die)
+        return real(self, proposal_id, index, workout_id, **kw)
+    monkeypatch.setattr(Store, "record_claimed_workout", die)
     with pytest.raises(_Crash):
         owner_apply(store, fake, pid, today=today)
-    monkeypatch.setattr(Store, "record_proposal_item", real)
+    monkeypatch.setattr(Store, "record_claimed_workout", real)
     assert _ops(store, pid, "upload") == ["confirmed"] and _library(fake) == 1
     fresh = Store(store.path)
     assert _claims(fresh, pid)[0] == "sending"
@@ -234,16 +237,19 @@ def test_schedule_response_classes(store, today, mode, claim):
 def test_schedule_crash_after_the_receipt_before_the_save(store, today, monkeypatch):
     fake = _Matrix()
     day, pid = _session(store, today)
-    real = Store.record_proposal_item
+    # R1-01A R4-AI-01: the claim and the record are one call now
+    # (`record_claimed_workout`, one transaction); the crash is put in place
+    # of it - the same point, after the receipt (was `record_proposal_item`).
+    real = Store.record_claimed_workout
 
-    def die(self, proposal_id, index, workout_id):
+    def die(self, proposal_id, index, workout_id, **kw):
         if index == SCHED:
             raise _Crash()
-        return real(self, proposal_id, index, workout_id)
-    monkeypatch.setattr(Store, "record_proposal_item", die)
+        return real(self, proposal_id, index, workout_id, **kw)
+    monkeypatch.setattr(Store, "record_claimed_workout", die)
     with pytest.raises(_Crash):
         owner_apply(store, fake, pid, today=today)
-    monkeypatch.setattr(Store, "record_proposal_item", real)
+    monkeypatch.setattr(Store, "record_claimed_workout", real)
     assert _ops(store, pid, "schedule") == ["confirmed"] and len(_on_day(fake, day)) == 1
     assert _calls(fake, "push") == 0, "the crash came before the push"
     fresh = Store(store.path)
@@ -270,7 +276,11 @@ RESTORE_CASES = [
     pytest.param(("answer", "OK"), "unknown", id="truthy-string"),
     pytest.param(("answer", None), "unknown", id="falsy-None"),
     pytest.param(("answer", {}), "unknown", id="falsy-dict"),
-    pytest.param("raise_before", "proven", id="exception-before-send"),
+    # R1-01A R4-AI-05: a refused connection is only a class-name hint, not
+    # proof - the put-back is UNCLEAR and its claim KEPT (was "proven":
+    # "nothing was written", claim released); never sent again although,
+    # here, nothing was filed. Only the exact False (`Denied`) proves it.
+    pytest.param("raise_before", "kept", id="exception-before-send"),
     pytest.param("raise_after", "unknown", id="exception-after-send"),
 ]
 
@@ -303,6 +313,14 @@ def test_restore_response_classes(store, today, mode, kind):
         assert _on_day(fake, day) == [] and r.get("restored") is not True
         assert r.get("restored") != "unknown" and RESTORE not in _claims(store, pid)
         assert any("nothing was written" in w for w in out["warnings"]), out["warnings"]
+    elif kind == "kept":                                         # R1-01A R4-AI-05
+        assert _on_day(fake, day) == []
+        assert r["restored"] == "unknown" and _claims(store, pid)[RESTORE] == "unknown"
+        text = " ".join(out["warnings"])
+        assert "nothing was written" not in text and "yourself" not in text, out["warnings"]
+        fake.data["m_restore"] = None
+        owner_undo(store, fake, pid, today=today)              # never re-sent
+        assert _calls(fake, "restore") == 1 and _on_day(fake, day) == []
     else:
         assert _on_day(fake, day) == [w1], "Garmin may have put it back"
         assert r["restored"] == "unknown" and _claims(store, pid)[RESTORE] == "unknown"
