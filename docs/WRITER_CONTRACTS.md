@@ -262,6 +262,21 @@ provided "as approved" includes the DAY. Before AG-02 (final audit of
 day, and the summary named the approved day. That claim was contradicted
 and is now restored by AG-02 below.
 
+**AH-02 and AH-03: whole also under unknown and in-loop failures.**
+- AH-02: a group member whose cancellation outcome is open
+  (`cancel_unresolved`, never sent again) spoils its group in the preflight
+  exactly as a changed target does: the rest is withheld (invariant B). A
+  member that is merely `unclear` and could not be re-read in this apply
+  (calendar unreadable) holds the rest back for this apply only.
+- AH-03: once a member did NOT come off in the loop, the rest of its group
+  is not sent a cancellation in that apply. Refused for good
+  (`removed=False`): the rest is withheld as by the preflight. Open for a
+  retry (`removed=None`, e.g. a decline or a refused connection): the rest
+  waits, unflagged, and both go on the next apply.
+- What remains partial is only the case named above: a member that changes
+  between its successful predecessor's cancellation and its own (disclosed,
+  with an undo). Pinned by `test_ah02_*`, `test_ah03_*`.
+
 **AG-02: the day is part of the target.** Every check made before a
 cancellation compares the day as well as (calendar id, workout id):
 
@@ -392,38 +407,47 @@ declined put-back a new undo of that proposal still does not put it back
 
 Limitation (AF-04, P3, fail closed): a scheduling failure that proves
 nothing only by a class-name hint (a refused connection) is recorded with
-`nothing_sent: False` and still holds as before. Its claim is released as
-before, so that proposal itself can be applied again; an undo held by it
-waits for reconciliation.
+`nothing_sent: False` and still holds as before. Since AH-04 (below) its
+claim is no longer released either: that proposal does not schedule it
+again, and an undo held by it waits for reconciliation.
 
-**AG-03: the hints are judged two ways - documented asymmetry, not
-resolved.** The AF-04 rationale "the hints have no contract basis, so they
-never grant ..." is true for the undo side only. The same `_created_nothing`
-hints (class names, 4xx) DO grant on the apply side:
+**AG-03 (superseded by AH-04).** In 883b215 the apply retried a scheduling
+whose failure only a class-name hint called harmless, while every undo
+counted it as possibly placed; this was documented as an asymmetry. The
+final audit of 883b215 showed that the apply side is not fail closed: on
+the real requests/urllib3 stack an `SSLError` raised AFTER Garmin received
+and filed the scheduling POST is such a hint, and the app then offered and
+made a second placement, saying "what is already there will not be written
+twice" (AH-04, P1).
 
-- `plan._place` releases the scheduling claim and tells the athlete the
-  proposal can be applied again, so the apply RETRIES the scheduling;
-- `write_guard.effect` records an `unschedule` failure with
-  `nothing_sent=_created_nothing(exc)`, which lets that cancellation be
-  sent again;
-- while every undo (`_placed_after_removal`, `_uncertain_items`, the
-  proposal's own undo) counts the refused scheduling as an unconfirmed
-  `schedule` event - possibly placed - until reconciliation.
+**AH-04: a scheduling whose outcome is open is never sent again.**
+- `plan._place` releases the scheduling claim ONLY for a `write_guard.Denied`
+  (raised before the request, or the provider's exact `False`). Any other
+  failure - a class-name hint, a status code, a timeout - keeps the claim
+  `unknown`, sets `schedule_unknown`, and the warning says the day is unclear
+  and that it is not sent again. `_created_nothing` itself is unchanged
+  (directive 11); the scheduling path no longer acts on it.
+- Before claiming, `_place` refuses while the ledger holds an `unknown`
+  `schedule` event of that workout that is not a proven no-op
+  (`plan._open_scheduling_of`, the predicate the undo side uses,
+  `_scheduled_nothing`). A claim released by an older version or by hand
+  grants nothing.
+- `pending_of` leaves such a session out, so neither the summary nor the
+  card nor `doctor` offers an apply for it. The summary line now reads
+  "apply this proposal again to add them; a step whose outcome Garmin did
+  not confirm is not counted here and is not sent again".
+- The undo side is unchanged: the event still counts as a possible
+  placement (`_placed_after_removal`, `_uncertain_items`). Both sides now
+  give the same reading. Settling it is a reconciliation matter.
+- Cost: a scheduling refused at connect (nothing filed) now waits for
+  reconciliation like a lost answer. That is the Owner directive's choice
+  (no retry that can duplicate an external effect).
 
-So one refused connection can make the apply place the session again
-(confirmed) while another change's undo on that day stays refused and the
-placing proposal's own undo never closes. This fails closed for the undo;
-the apply-side retry rests on the hint. Making the apply strict too (no
-claim release on a hint) changes seven established liveness expectations
-(`test_tools` resume and retry tests, `test_writer_response_matrix`
-`exception-before-send`, two `test_r4_review_probes`), so it was not made in
-this round; the choice is the Owner's (R1-01A AG-03). What changed: the
-apply's text no longer contradicts the undo's. Only a `Denied` (proved) says
-"apply the proposal again"; a hint says "uploaded but NOT scheduled as far
-as this app can confirm ... Garmin's error suggests nothing was placed,
-which is not proven: look at D in your Garmin calendar; if it is not there,
-apply the proposal again". Pinned by
-`tests/test_r4_ag_final_audit.py::test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed`.
+Pinned by `tests/test_r4_ah_final_audit.py::test_ah04_*`,
+`tests/test_r4_ah_real_stack.py` (real `requests`/`urllib3`, loopback TLS)
+and `tests/test_r4_ag_final_audit.py::test_ag03_ah04_*`. Seven earlier
+liveness expectations were changed to the safe behaviour (register,
+"Final audit of 883b215").
 
 ### RV4-04: a refused session is not pending
 
@@ -578,12 +602,46 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
     the file save).
   Any proposal's confirmed put-back of W that the record still shows ends
   the condition (the later change was undone first, so the earlier undo
-  works). Loss of evidence refuses. Undo refuses the put-back ("a later
-  change moved it on - undo that one first") when the mark OR this rule
-  says so. Pinned in-process by `test_r4_ag_final_audit.py::test_ag01_*`
-  and with a real SIGKILL and fresh processes by `test_r4_ag_sigkill.py`.
+  works). Loss of evidence refuses. Pinned in-process by
+  `test_r4_ag_final_audit.py::test_ag01_*` and with a real SIGKILL and
+  fresh processes by `test_r4_ag_sigkill.py`.
+- **AH-01: decided before anything is written, one reading of one event.**
+  The mark OR the ledger rule (`plan._moved_on_by`, which also names the
+  moving change and whether its cancellation was confirmed) is evaluated
+  as a PREFLIGHT of `undo`, beside `_placed_after_removal`, and refuses the
+  WHOLE undo with nothing written. In 883b215 it ran after the take-off
+  loop: the undo took its own session off and only then refused the
+  put-back, leaving both off. The text says "undo that change first" only
+  when that cancellation is confirmed; when its outcome is unknown it says
+  Garmin did not confirm it and the undo waits for reconciliation.
+  An apply-side cancellation by another change that is `unknown` and whose
+  failure only a class-name hint calls harmless counts as "may have come
+  off" for BOTH readings: `_moved_on_by`, and the undo's own cancellation
+  (`write_guard.foreign_cancellation_open`, checked in `owner_target` for
+  an undo): the undo does not take its own session off on the assumption
+  that it stayed. Only a `Denied` failure (exact decline) settles it.
+  Pinned by `tests/test_r4_ah_final_audit.py::test_ah01_*`.
+- **AH-05: a same-day chain undone newest first.** `_placed_after_removal`
+  does not count a CONFIRMED scheduling whose receipt is one of THIS
+  proposal's sessions that this undo takes off, when the ledger shows this
+  proposal's own confirmed apply-side scheduling of that workout (another
+  change's undo put it back). If it does not come off, the put-back is
+  suppressed anyway (`removed < len(placed)`). A genuine foreign session
+  still refuses (F-4). When every change named in that refusal is already
+  undone, the text no longer says "undo that change first"
+  (`test_ah05_*`). The earlier claim above, "the later change was undone
+  first, so the earlier undo works", held across days only; it now holds
+  on the same day too.
 
 ## Known limitations found by the R4 review (pre-existing, not changed)
+
+- **AH-06 (P3, documented, not changed).** (a) RV4-09, below. (b) Every
+  `Store._conn` waits behind a running apply, including during its provider
+  calls: a liveness cost for dashboard reads, not a safety issue. (c) After
+  another change's cancellation of a session ended unknown (a hint
+  included), the earlier change's undo is refused until an operator settles
+  that event (AH-01): fail closed, and the text says so; no in-app
+  reconciliation exists by scope.
 
 - **RV4-08: a crash after a confirmed schedule receipt.** The process can die
   after the receipt was confirmed and before `record_proposal_item`. The
@@ -627,7 +685,10 @@ Two cases are decisive by our own construction:
 - `IncompleteReceipt` / `AmbiguousOutcome`, which are never a no-effect.
 
 A misclassified real exception could release a claim for a write that
-happened. This is a known limitation; it is not a verified guarantee. The
-hints still grant a scheduling retry and a re-sendable cancellation on the
-apply side, while every undo treats the same scheduling as possibly placed
-(AG-03 above).
+happened. This is a known limitation; it is not a verified guarantee. Since
+AH-04 the hints no longer release a SCHEDULING claim (only a `Denied`
+does). They still release an upload claim (a duplicate library workout, not
+a calendar entry) and still mark a failed cancellation re-sendable
+(`cancellation_unresolved`): a conditional cancellation sent again cannot
+duplicate an effect. For an UNDO, a hint-classified cancellation by another
+change counts as "may have come off" (AH-01).

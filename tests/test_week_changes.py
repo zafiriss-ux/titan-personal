@@ -725,7 +725,11 @@ def test_a_change_moved_on_again_is_not_undone_into_a_double(store, today):
     out = owner_undo(store, fake, c1["id"], today=today)
     days = sorted(s["date"] for s in fake.data["schedule"].values())
     assert monday.isoformat() not in days, (days, out)
-    assert any("later change moved it on" in w for w in out.get("warnings") or []), out
+    # R1-01A R4-AH-01: "moved on" is decided before anything is written and
+    # refuses the WHOLE undo - an error, nothing changed (was: a warning
+    # after the undo's own take-off loop had run).
+    assert "later change moved it on" in (out.get("error") or ""), out
+    assert plan.read(c1["id"], store)["status"] == "applied", out
 
 
 def test_a_change_whose_new_day_passed_is_not_undone_into_a_double(store, today):

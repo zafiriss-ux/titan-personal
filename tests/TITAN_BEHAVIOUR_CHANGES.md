@@ -767,3 +767,123 @@ AG candidate before its last three tests were added:
   - MO-empty-own: an undo-side cancellation of W's last put-back by a
     proposal other than this one is not reachable (the put-back is restored
     into this proposal's file; the other proposal is `undone`).
+
+## Final audit of 883b215 (2026-11-21): AH-01 .. AH-06
+
+Internal independent audit of `883b215` (`AUDIT-883b215.md`): two P1, three
+P2, one P3, gate FAIL. The auditor's probes are kept as tests that require
+the safe behaviour (`tests/test_r4_ah_final_audit.py`; the real
+requests/urllib3 TLS probe in `tests/test_r4_ah_real_stack.py`).
+
+| Id | Severity | Disposition | Change | Tests |
+|---|---|---|---|---|
+| AH-01 | P1 (regression of 883b215) | FIXED | "Moved on" (mark or ledger, `plan._moved_on_by`) is a PREFLIGHT of `undo` and refuses the whole undo with nothing written; the text names the change and says when its cancellation's outcome is unknown. An unknown foreign cancellation that only a class-name hint calls harmless counts as "may have come off" for both readings: `_moved_on_by` and the undo's own cancellation (`write_guard.foreign_cancellation_open` in `owner_target`). | `test_ah01_p08_*`, `test_ah01_an_undo_never_takes_its_own_session_off_*`, `test_ah01_moved_on_refuses_the_whole_undo_before_any_take_off` (kills the timing mutant) |
+| AH-04 | P1 (pre-existing; supersedes AG-03) | FIXED, fail closed | `_place` releases a scheduling claim only for a `Denied`; any other failure keeps it `unknown` (`schedule_unknown`, not pending, never sent again). Before claiming, an open `schedule` event of the workout in the ledger refuses (`plan._open_scheduling_of`). Summary, warning and `doctor` text no longer promise "will not be written twice" for an unclear step. `_created_nothing` is unchanged. | `test_ah04_p03_*`, `test_ah04_an_open_scheduling_holds_*`, `test_ah04_a_proven_no_op_scheduling_is_still_retried` (control), `test_r4_ah_real_stack::test_ah04_p04_*` (2), `test_ag03_ah04_*` |
+| AH-02 | P2 | FIXED | A group member whose cancellation outcome is open spoils its group in the AF-02 preflight (rest withheld). One unclear and not re-read in this apply holds the rest back for this apply. | `test_ah02_p02_*` (incl. the control) |
+| AH-03 | P2 | FIXED | In the loop, once a member did not come off, the rest of its group is not sent: withheld if it was refused for good, waiting (unflagged) if it is retryable. | `test_ah03_*` (3) |
+| AH-05 | P2 (pre-existing) | FIXED | `_placed_after_removal` does not count this proposal's own session that another change's undo put back and that this undo takes off first (ledger identity: this proposal's confirmed apply-side scheduling of the workout). Genuine foreign sessions still refuse; when every named change is undone the text says so instead of "undo that change first". | `test_ah05_p05_*`, `test_ah05_p06_*`, `test_ah05_p07_*` (control), `test_ah05_a_foreign_put_back_still_refuses_*` |
+| AH-06 | P3 | DOCUMENTED | WRITER_CONTRACTS, "Known limitations": RV4-09, reads waiting behind a running apply, and the AH-01 refusal that waits for reconciliation. | - |
+
+### Existing expectations changed
+
+Each line is marked in the code with `R1-01A R4-AH-nn`.
+
+- `tests/test_week_changes.py::test_a_change_moved_on_again_is_not_undone_into_a_double`
+  (R4-AH-01): "later change moved it on" was a warning after the undo's
+  take-off loop; it is now the error of a whole refusal. The test also
+  asserts the change stays `applied`. The calendar assertion is unchanged.
+- `tests/test_r4_ag_final_audit.py::_refused_undo` (used by the AG-01
+  tests) and `tests/test_r4_ag_sigkill.py::_undo_refused` (g1, g2)
+  (R4-AH-01): the same text moved from `warnings` to `error`; the
+  calendar, restore and status assertions are unchanged.
+- `tests/test_r4_ag_final_audit.py::test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed`
+  renamed `test_ag03_ah04_a_refused_connection_scheduling_is_never_sent_again`
+  (R4-AH-04): it pinned the retry after a hint; it now pins the safe
+  behaviour (no second scheduling, unclear text, not pending, both undos as
+  before).
+- `tests/test_tools.py::test_a_refused_scheduling_call_is_still_retried`
+  renamed `test_a_refused_scheduling_call_is_not_sent_again_on_a_status_hint`
+  (R4-AH-04): a 400 is a hint, not proof; one call, never a second.
+- `tests/test_tools.py::test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume`
+  renamed `test_uploaded_with_an_unclear_scheduling_is_not_done_and_is_not_sent_again`
+  (R4-AH-04): after a `ConnectionError` it is not done, not pending,
+  "unclear", and a resume sends no second scheduling (no second upload, as
+  before).
+- `tests/test_tools.py::test_the_summary_drops_the_claim_whose_step_failed[schedule refused]`
+  (R4-AH-04): the reported fragment is "is unclear" (was "NOT
+  scheduled"); the affirmative claim must still be gone.
+- `tests/test_tools.py::test_a_resume_gives_every_uploaded_session_its_day`
+  and `test_every_claimed_step_of_an_apply_happens_exactly_once[scheduling]`
+  (R4-AH-04): their SETUP now leaves the sessions uploaded with NO
+  scheduling sent (the read-back before the day fails), the state a resume
+  may finish; a refused connection is no longer that state. Their
+  assertions (every session gets its day; exactly one scheduling call in
+  the race) are unchanged.
+- `tests/test_writer_response_matrix.py::test_schedule_response_classes[exception-before-send]`
+  (R4-AH-04): the claim is kept (`unknown`), never released; a second apply
+  sends nothing (was: released and retried).
+- `tests/test_r4_review_probes.py::_RefuseSchedule`
+  (`test_an_own_removal_the_ledger_contradicts_holds_its_replacement`,
+  `test_a_holder_that_becomes_undoable_puts_the_session_back_in_reach`)
+  (R4-AH-04): the "placed nothing, pending" premise is now made by a failed
+  read-back before the scheduling (no request sent); a refused connection
+  no longer gives that state. Assertions unchanged.
+- `tests/test_r4_af_final_audit.py::test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day`
+  (R4-AH-03): W2 is listed first so that it is the entry attempted and
+  refused; listed second it is no longer sent at all after W1's refusal in
+  the same apply. Assertions unchanged (index of W2 adjusted).
+- No test or assertion was deleted, skipped, xfailed or weakened.
+  `tests/reproduce_dependencies.py` and `tests/reproduce_replay_race.py` are
+  byte-identical.
+
+### Earlier auditors' probes that still fail, by decision
+
+- `audit-9cff22b/probes::test_af04_refused_connection_does_not_hold_another_undo_after_it_was_resolved`
+  and `audit-fable/probes::test_af04_proven_noop_foreign_schedule_holds_undo_forever`
+  asked the app to trust the hint; AH-04 decides the opposite (fail closed).
+- `audit-883b215/probes::test_p04_*` asserts `_created_nothing(exc) is
+  False`; directive 11 keeps `_created_nothing` unchanged. The repo test
+  pins the observation (`_created_nothing` says True) and requires that the
+  scheduling path does not act on it.
+
+### Not changed
+
+- Option A, legitimate same-day doubles, F-4 for genuine foreign sessions,
+  RV4-05, the eight earlier corrections, AF-01..AF-07, AG-01/02/04, M-3,
+  F-A01, F-A01b, the reconciliation tool and `_created_nothing`.
+
+### Mutation (builder, scratch copy of the AH candidate, `PYTHONPATH=<copy>/src`)
+
+Subset: the AF set plus `test_r4_af_*`, `test_r4_ag_*`, `test_r4_ah_*`,
+`tests/test_tools.py`, `test_week_changes.py` and
+`test_writer_response_matrix.py`, `-x`, offline (`unshare -rn` with the
+loopback interface up, which the real-stack test needs); 801 tests on the
+unmutated control. Builder mutants (`mutants_ah.py`, 21 plus BASE, a
+mutant may edit several places). A first run without the loopback
+interface failed BASE on the real-stack test; the six results it decided
+were run again with loopback up (below). The other 15 were killed by other
+tests and stand.
+
+- Killed (15): AH1-timing (the moved-on decision moved after the take-off
+  loop, the 883b215 order: killed by `test_ag01_control_*`, and also by
+  `test_ah01_p08_*` and `test_ah01_moved_on_refuses_the_whole_undo_before_any_take_off`,
+  re-checked), AH1-ot, AH1-fco-hint, AH1-mo-hint, AH1-text, AH4-release,
+  AH4-pre, AH4-pre-nothing (liveness), AH4-warn, AH2-unres, AH3-off,
+  AH3-final, AH3-open (liveness), AH5-off, AH5-text.
+- Survived, then killed by an assertion added after the run (1): AH4-summary
+  (the old "will not be written twice" line), by the summary assertions in
+  `test_ah04_a_proven_no_op_scheduling_is_still_retried` (re-checked on a
+  scratch copy).
+- Survived, judged equivalent by construction (5):
+  - AH1-fco-own: an undo cancels only its own placed items; its own
+    apply-side cancellations target its replaces entries, never those ids.
+  - AH1-fco-super: after a later confirmed cancellation the entry is off;
+    `owner_target`'s raw read refuses it as missing - nothing is sent either
+    way (only the warning wording differs).
+  - AH1-mark: the mark is written only after a confirmed foreign
+    cancellation, which the ledger rule reads; `_untake` clears both.
+  - AH2-defer: with the calendar unreadable, `owner_target`'s raw read
+    refuses every cancellation, so no mate can be sent in that apply.
+  - AH5-mine: an item holds a schedule id only after a confirmed placement
+    of its workout, first by its own apply; the ledger condition is defence
+    in depth.

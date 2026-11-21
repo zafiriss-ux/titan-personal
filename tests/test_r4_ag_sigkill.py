@@ -222,7 +222,8 @@ def _undo_refused(home, n):
     u = _run(home, "undo_y")
     assert {k: u[k] for k in ("restores", "d1", "d3", "y_status")} == {
         "restores": 0, "d1": [], "d3": [n], "y_status": "applied"}, u
-    assert any("a later change moved it on" in w for w in u["warnings"] or []), u
+    # R1-01A R4-AH-01: refused WHOLE before anything is written - an error.
+    assert "a later change moved it on" in (u["error"] or ""), u
 
 
 def test_g1_sigkill_before_the_taken_off_mark_keeps_the_moved_on_guard(home):

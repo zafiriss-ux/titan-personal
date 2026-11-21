@@ -2195,7 +2195,13 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
         if r.get("removed") is False:
             return True
         if id(r) not in open_ids:
-            return False
+            # R1-01A AH-02: a member whose cancellation outcome is open (never
+            # sent again) may or may not be off - it spoils its group exactly
+            # as a changed target does (invariant B: losing the answer never
+            # permits more). One unclear and not re-read now (the calendar
+            # could not be read) holds the rest back for this apply (below).
+            return bool(r.get("removed") is None and not r.get("restored")
+                        and r.get("cancel_unresolved"))
         if r.get("for_item") in skipped or str(r.get("day") or "") < anchor.isoformat():
             return True
         return not _target_as_approved(store, r, today=anchor)
@@ -2213,8 +2219,37 @@ def apply(store: Store, client, proposal_id: str, *, today: date | None = None) 
                 f"replacement that can no longer be made as approved ("
                 + ", ".join(f"\"{x.get('title')}\" on {x.get('day')}" for x in spoilt)
                 + " is not as approved) - it stays; file a new change")
+    # R1-01A AH-03: once a member of a group did not come off in THIS apply,
+    # the rest of that group is not sent a cancellation. Refused for good
+    # (`removed=False`): withheld like the preflight. Open for a retry
+    # (`removed=None`): the rest waits for that retry, nothing flagged.
+    group_of = {id(r): gi for gi, g in enumerate(_replacement_groups(p)) for r in g}
+    broken: dict[int, str] = {
+        group_of[id(r)]: "open" for r in p.get("replaces") or []
+        if id(r) in group_of and id(r) not in open_ids and r.get("removed") is None
+        and not r.get("restored") and r.get("unclear")}
+    prev = None
     for r in todo:
+        if prev is not None and prev.get("removed") is not True and not prev.get("withheld"):
+            gi = group_of.get(id(prev))
+            if gi is not None and broken.get(gi) != "final":
+                broken[gi] = "final" if prev.get("removed") is False else "open"
+        prev = r
         if r.get("withheld"):
+            continue
+        gi = group_of.get(id(r))
+        if gi in broken and r.get("removed") is None:
+            if broken[gi] == "final":
+                r.update(removed=False, withheld=True, rev=int(r.get("rev") or 0) + 1)
+                warnings.append(
+                    f"did NOT remove \"{r.get('title')}\" from {r.get('day')}: it is part of a "
+                    f"replacement that can no longer be made as approved (another entry of it "
+                    f"did not come off) - it stays; file a new change")
+            else:
+                retry_replaces = True
+                warnings.append(
+                    f"did NOT remove \"{r.get('title')}\" from {r.get('day')} yet: another entry "
+                    f"of the same replacement did not come off - apply again to retry both")
             continue
         sid, wid_was = int(r["schedule_id"]), r.get("workout_id")
         if r.get("for_item") in skipped:
@@ -2482,6 +2517,17 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
     if problems:
         warnings.extend(f'MISMATCH on Garmin, {day} "{spec.name}": {x}' for x in problems)
         return
+    # R1-01A AH-04: never scheduled again while the ledger holds a scheduling
+    # of this workout whose outcome is open - Garmin may have filed it and
+    # lost the answer. Only a proven no-op (`_scheduled_nothing`, a `Denied`)
+    # settles one. Checked before the claim: a claim released by an older
+    # version, or by hand, grants nothing here.
+    if _open_scheduling_of(store, wid):
+        it["schedule_unknown"] = True
+        warnings.append(f"{day} \"{spec.name}\": an earlier attempt to put it on the calendar "
+                        f"has no confirmed outcome - it may be there already and is not sent "
+                        f"again; look at {day} in your Garmin calendar")
+        return
     # The scheduling has its own claim, so two resumes cannot both put the same
     # workout on the calendar twice.
     if not store.claim_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx):
@@ -2503,29 +2549,25 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
         placed_nothing = False
     except Exception as exc:  # noqa: BLE001
         sid = None
-        placed_nothing = _created_nothing(exc)
+        # R1-01A AH-04 (supersedes AG-03): only a `Denied` PROVES nothing was
+        # placed (raised before the request, or the provider's exact False).
+        # A class-name hint or a status is no proof - a real TLS error after
+        # Garmin filed the entry is called `SSLError` - so the claim is kept
+        # `unknown` and nothing is scheduled again (invariant F).
+        placed_nothing = isinstance(exc, _write_guard.Denied)
         if isinstance(exc, _write_guard.IncompleteReceipt):
             # R2-01: Garmin answered, without a calendar id - the entry may be there.
             warnings.append(f"\"{spec.name}\" uploaded, but Garmin returned no calendar id - "
                             f"it is unclear whether it is on {day} - look at your Garmin "
                             f"calendar before applying again")
+        elif placed_nothing:
+            warnings.append(f"\"{spec.name}\" uploaded but NOT scheduled: "
+                            f"{type(exc).__name__}: {exc} - apply the proposal again to give it "
+                            f"a day")
         else:
-            # R1-01A AG-03: only a `Denied` PROVES nothing was placed. A
-            # class-name hint or a status lets the apply retry (as before),
-            # but the attempt stays an unconfirmed `schedule` event that the
-            # undo checks count - so the text says it is not proven, never
-            # a plain "NOT scheduled" next to "may still hold a session".
-            proven = isinstance(exc, _write_guard.Denied)
-            warnings.append(
-                f"\"{spec.name}\" uploaded but NOT scheduled"
-                + ("" if proven or not placed_nothing else " as far as this app can confirm")
-                + f": {type(exc).__name__}: {exc} - "
-                + ("apply the proposal again to give it a day" if proven else
-                   f"Garmin's error suggests nothing was placed, which is not proven: look at "
-                   f"{day} in your Garmin calendar; if it is not there, apply the proposal again "
-                   f"to give it a day" if placed_nothing else
-                   f"it is unclear whether it is on {day} - look at your Garmin calendar before "
-                   f"applying again"))
+            warnings.append(f"\"{spec.name}\" uploaded; whether it is on {day} is unclear "
+                            f"({type(exc).__name__}: {exc}) - it is not sent again; look at {day} "
+                            f"in your Garmin calendar")
     if sid is None and placed_nothing:
         store.release_proposal_item(proposal_id, SCHEDULE_CLAIM_BASE - idx)
     elif sid is None:
@@ -2550,6 +2592,21 @@ def _place(store: Store, client, proposal_id: str, idx: int, it: dict,
         problems = [f"could not read the workout back: {type(exc).__name__}: {exc}"]
     it["verified"] = not problems
     warnings.extend(f"MISMATCH on Garmin, {day} \"{spec.name}\": {x}" for x in problems)
+
+
+def _open_scheduling_of(store: Store, workout_id: int) -> bool:
+    """R1-01A AH-04, read-only: the ledger holds an `unknown` `schedule` of
+    this workout (any proposal, apply or undo side) that is not a proven
+    no-op (`_scheduled_nothing`). Such a scheduling may have been filed."""
+    for e in _ledger_rows(store, "operation='schedule' AND outcome='unknown'"):
+        try:
+            if int(e["evidence"]["workout_id"]) != int(workout_id):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not _scheduled_nothing(e):
+            return True
+    return False
 
 
 def _undo_scope(store: Store, p: dict, anchor: date) -> tuple[list[dict], list[dict], list[dict]]:
@@ -2662,16 +2719,52 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # still there - that session may be what took its place. Refused whole,
     # before anything is written. A session placed before the removal does
     # not block; the in-proposal rule (P1-03, below) is unchanged.
-    beside = _placed_after_removal(store, proposal_id, live)
+    # R1-01A AH-05: this proposal's OWN session that this undo takes off is
+    # not "another change's placement", even when another change's undo put
+    # it back (a same-day chain undone newest first). Ledger identity: its
+    # workout has this proposal's confirmed apply-side scheduling.
+    ours_now = {w["workout_id"] for w in store.own_workouts() if w["workout_id"]}
+    taking_off = {(int(it["schedule_id"]), int(it["workout_id"])) for it in placed
+                  if it.get("workout_id") in ours_now
+                  and str(it.get("day") or "") >= anchor.isoformat()}
+    beside = _placed_after_removal(store, proposal_id, live, taking_off=taking_off)
     if beside:
+        holders = sorted({o.split(" (")[0] for _, os in beside for o in os})
+        all_undone = all((read(h, store) or {}).get("status") == "undone" for h in holders)
         return {**p, "error": ("undo refused, nothing was changed: putting back "
                                + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}"
                                            for r, _ in beside)
                                + " would sit beside a session another change placed - or may "
                                  "have placed, Garmin's answer not settled - there after it came "
                                  "off (" + ", ".join(sorted({o for _, os in beside for o in os}))
-                               + "). Nothing on your calendar changed; undo that change first, or "
-                                 "check Garmin Connect where its outcome is unknown")}
+                               + "). Nothing on your calendar changed; "
+                               + ("that change is already undone, yet what it placed is still on "
+                                  "record there - check Garmin Connect" if all_undone else
+                                  "undo that change first, or check Garmin Connect where its "
+                                  "outcome is unknown"))}
+    # R1-01A AH-01: "moved on" is decided BEFORE anything is taken off and
+    # refuses the whole undo - nothing written. Decided after the take-off
+    # loop (883b215), the undo took its own session off and only then
+    # refused the put-back: both gone, no undo left.
+    if to_restore:
+        moved = {}
+        for it in p["items"]:
+            by = _moved_on_by(store, proposal_id, it)
+            if it.get("taken_off_by"):
+                by = sorted(set(by) | {f"{it['taken_off_by']} (took it off)"})
+            if by:
+                moved[it.get("day")] = by
+        if moved:
+            unknown = any("outcome unknown" in b for bs in moved.values() for b in bs)
+            return {**p, "error": (
+                "undo refused, nothing was changed: putting back "
+                + ", ".join(f"\"{r.get('title')}\" on {r.get('day')}" for r in to_restore)
+                + ": a later change moved it on - the session that took its place ("
+                + "; ".join(f"{d}: " + ", ".join(bs) for d, bs in sorted(moved.items()))
+                + "). " + ("Garmin did not confirm whether that cancellation went through: "
+                           "look at your Garmin calendar - this undo cannot be completed until "
+                           "the outcome is settled (operator reconciliation)" if unknown else
+                           "Undo that change first"))}
     # R2-02: what is put back must still be exactly the session the athlete
     # approved - read back from Garmin, the same workout, verified against
     # its approved spec - and the adapter must be able to put it back only
@@ -2745,18 +2838,13 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # only a "change" - a plain swap (`propose(..., replaces=...)`) put the old
     # session back beside a new one that would not come off.
     if to_restore:
-        # R1-01A AG-01: decided from the writer ledger, not only from the
-        # `taken_off_by` file mark (best effort, written after the fact,
-        # never replayed): a crash or an I/O error lost it.
-        moved_on = [it for it in p["items"]
-                    if it.get("taken_off_by") or _moved_on(store, proposal_id, it)]
-        # Placed as far as anyone knows: a lost answer may mean it is on the
-        # calendar (round 2: undo put Saturday back beside Friday).
+        # "Moved on" (AG-01) was decided before anything was written (AH-01,
+        # above). Placed as far as anyone knows: a lost answer may mean it is
+        # on the calendar (round 2: undo put Saturday back beside Friday).
         unsure = unsure_items
-        if moved_on or unsure or removed < len(placed):
-            why = ("a later change moved it on - undo that one first" if moved_on
-                   else "the session that took its place may be on your calendar - look there "
-                        "first" if unsure
+        if unsure or removed < len(placed):
+            why = ("the session that took its place may be on your calendar - look there "
+                   "first" if unsure
                    # R1-01A review K2: what the app knows - not confirmed
                    # off (it may be gone if Garmin's answer was lost).
                    else "the session that took its place did not come off as far as this app "
@@ -2804,6 +2892,11 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
 
 
 def _moved_on(store: Store, proposal_id: str, it: dict) -> bool:
+    """R1-01A AG-01 / AH-01: see `_moved_on_by`."""
+    return bool(_moved_on_by(store, proposal_id, it))
+
+
+def _moved_on_by(store: Store, proposal_id: str, it: dict) -> list[str]:
     """R1-01A AG-01, read-only: session `it` of `proposal_id` was taken off
     by ANOTHER change's apply - durable evidence only:
 
@@ -2821,11 +2914,18 @@ def _moved_on(store: Store, proposal_id: str, it: dict) -> bool:
       proposal took it off (this undo, or a re-run after it died).
 
     Losing the file mark, an unknown outcome or a stale file never permits
-    the put-back; they refuse it ("a later change moved it on")."""
+    the put-back; they refuse it ("a later change moved it on").
+
+    R1-01A AH-01: an unknown cancellation whose failure only a class-name
+    hint calls harmless (`nothing_sent` without `Denied`) counts as "may have
+    come off" here AND for the undo's own cancellation
+    (`write_guard.foreign_cancellation_open`, checked in `owner_target`):
+    one reading of one ledger event. Returns `["<proposal> (<how>)", ...]`
+    for the moving cancellations, `[]` when not moved on."""
     try:
         wid = int(it.get("workout_id"))
     except (TypeError, ValueError):
-        return False
+        return []
     rows = _ledger_rows(store, "operation IN ('schedule','unschedule') AND outcome IN "
                                "('confirmed','unknown')")
 
@@ -2839,7 +2939,7 @@ def _moved_on(store: Store, proposal_id: str, it: dict) -> bool:
             and e["outcome"] == "confirmed" and ev_int(e, "workout_id") == wid}
     mine.discard(None)
     if not mine:
-        return False
+        return []
     off = []
     for e in rows:
         if e["operation"] != "unschedule" or e["action"] != "apply" or e["proposal"] == proposal_id:
@@ -2850,30 +2950,36 @@ def _moved_on(store: Store, proposal_id: str, it: dict) -> bool:
         if e["outcome"] == "unknown" and isinstance(f, dict) and f.get("nothing_sent") is True \
                 and f.get("class") == "Denied":
             continue                     # declined exactly: it did not come off
-        off.append(e["seq"])
+        off.append(e)
     if not off:
-        return False
-    later = [e for e in rows if e["operation"] == "schedule" and e["seq"] > max(off)
+        return []
+    by = sorted({f"{e['proposal']} ("
+                 + ("cancelled" if e["outcome"] == "confirmed" else "cancellation outcome unknown")
+                 + ")" for e in off})
+    top = max(e["seq"] for e in off)
+    later = [e for e in rows if e["operation"] == "schedule" and e["seq"] > top
              and ev_int(e, "workout_id") == wid]
     if not later:
-        return True
+        return by
     last = max(later, key=lambda e: e["seq"])
     back = ev_int(last, "provider_schedule_id")
     if last["outcome"] != "confirmed" or back is None:
-        return True                      # the last placement of W is not proven
+        return by                        # the last placement of W is not proven
     now = {w["workout_id"]: w["schedule_id"] for w in store.own_workouts()}.get(wid)
     if now is not None:
-        return int(now) != back
+        return by if int(now) != back else []
     # The record is empty: only THIS proposal's undo, confirmed, may have
     # taken that placement off (this undo, or a re-run after it died).
-    return not any(e["operation"] == "unschedule" and e["action"] == "undo"
+    put_back = any(e["operation"] == "unschedule" and e["action"] == "undo"
                    and e["proposal"] == proposal_id and e["outcome"] == "confirmed"
                    and e["seq"] > last["seq"] and ev_int(e, "workout_id") == wid
                    and ev_int(e, "schedule_id") == back for e in rows)
+    return [] if put_back else by
 
 
-def _placed_after_removal(store: Store, proposal_id: str,
-                          entries: list[dict]) -> list[tuple[dict, list[str]]]:
+def _placed_after_removal(store: Store, proposal_id: str, entries: list[dict], *,
+                          taking_off: set[tuple[int, int]] = frozenset()
+                          ) -> list[tuple[dict, list[str]]]:
     """R3 final review F-4 and R4-02, read-only: for each entry an undo would
     put back on day D, the OTHER proposals that placed - or MAY have placed -
     a session on D after this entry's confirmed removal:
@@ -2890,6 +2996,13 @@ def _placed_after_removal(store: Store, proposal_id: str,
 
     An event on another day, or before the removal, does not count. No
     confirmed removal found: fail closed, every such session on D counts.
+
+    R1-01A AH-05: a CONFIRMED scheduling whose receipt (schedule id, workout)
+    is in `taking_off` - a session of THIS proposal that this undo takes off
+    first - does not count when the ledger shows this proposal's own
+    confirmed apply-side scheduling of that workout (another change's undo
+    put it back). If it does not come off, the put-back is suppressed anyway
+    (`removed < len(placed)`). A genuine foreign session still counts.
     Returns `[(entry, ["<proposal> (<how>)", ...])]`."""
     if not entries:
         return []
@@ -2908,6 +3021,14 @@ def _placed_after_removal(store: Store, proposal_id: str,
             except (KeyError, TypeError, ValueError):
                 continue
     placements = [e for e in rows if e["operation"] == "schedule" and e["proposal"] != proposal_id]
+    mine: set[int] = set()
+    for e in rows:
+        if e["operation"] == "schedule" and e["outcome"] == "confirmed" \
+                and e["proposal"] == proposal_id and e["action"] == "apply":
+            try:
+                mine.add(int(e["evidence"]["workout_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
     in_flight = _schedule_claims_in_flight(store, proposal_id, rows)
     out = []
     for r in entries:
@@ -2931,6 +3052,8 @@ def _placed_after_removal(store: Store, proposal_id: str,
             except (KeyError, TypeError, ValueError):
                 others.append(f"{e['proposal']} (no valid receipt)")
                 continue
+            if key in taking_off and key[1] in mine:
+                continue                 # AH-05: our own session, coming off first
             if not any(seq > e["seq"] and (sid, wid) == key for seq, sid, wid in cancelled):
                 others.append(f"{e['proposal']} (placed)")
         others += [f"{pid} (scheduling in flight)" for pid, d in in_flight if d in (day, "*")]
@@ -3457,8 +3580,11 @@ def describe_result(p: dict) -> str:
                          f"(the workout stays in your library).")
     still = pending_of(p)
     if still and p.get("status") == "applied":
+        # R1-01A AH-04: counted here only what was never sent or is proven
+        # not placed (`pending_of` leaves out every unclear step).
         lines.append(f"Still NOT on Garmin: {still} session(s) - apply this proposal again to "
-                     f"add them; what is already there will not be written twice.")
+                     f"add them; a step whose outcome Garmin did not confirm is not counted "
+                     f"here and is not sent again.")
     refused = refused_items(p)
     if refused:
         # RV4-04: refused, not pending - applying again would refuse it again.

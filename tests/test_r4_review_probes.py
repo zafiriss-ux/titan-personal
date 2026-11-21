@@ -283,14 +283,19 @@ def test_a_declined_restore_keeps_the_replacement_off_on_a_new_apply(store, toda
 
 
 class _RefuseSchedule(_Cancel):
-    """`refuse_schedule`: the next scheduling is refused before anything is
-    sent (connection refused: proven nothing, the claim goes back)."""
+    """`refuse_schedule`: the next session is NOT scheduled and nothing is
+    sent for it - the read-back that precedes the scheduling fails, so no
+    scheduling request goes out and the session stays pending.
 
-    def schedule_workout(self, workout_id, date_str):
+    R1-01A R4-AH-04: before, the scheduling itself was refused at connect
+    (`ConnectionRefusedError`) and called "proven nothing". That is only a
+    class-name hint; such a scheduling is no longer sent again (AH-04), so
+    it is not the "placed nothing, pending" state these tests need."""
+
+    def get_workout_by_id(self, workout_id):
         if self.data.pop("refuse_schedule", False):
-            self._n("schedule")
-            raise ConnectionRefusedError("refused")
-        return super().schedule_workout(workout_id, date_str)
+            raise ConnectionError("gateway")
+        return super().get_workout_by_id(workout_id)
 
 
 def test_an_own_removal_the_ledger_contradicts_holds_its_replacement(store, today):

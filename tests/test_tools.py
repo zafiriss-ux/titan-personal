@@ -1081,7 +1081,9 @@ class _UnscheduleRefused(FakeGarmin):
 #: watch", and a test that forbids the short form passes on a summary that is
 #: already correct while failing on one that is too.
 _CLAIMS_MUST_VANISH = [
-    ("schedule refused", _ScheduleRefused, ") scheduled for", "NOT scheduled"),
+    # R1-01A R4-AH-04: a refused connection is a class-name hint, not proof
+    # that nothing was filed - reported as UNCLEAR (was "NOT scheduled").
+    ("schedule refused", _ScheduleRefused, ") scheduled for", "is unclear"),
     ("schedule answered without an id", _ScheduleSilent, None, "no calendar id"),
     # R1-01A: the hardening patch rewords these two reports (it never claims a
     # device receipt, and names the read-back as an executable-workout check).
@@ -1675,12 +1677,19 @@ def test_the_week_shows_the_weeks_it_was_sized_from(store, today):
     assert "down week or taper" in p["preview"]
 
 
-def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(store, today,
-                                                                              monkeypatch):
+def test_uploaded_with_an_unclear_scheduling_is_not_done_and_is_not_sent_again(store, today,
+                                                                               monkeypatch):
     """Uploaded alone is a workout in the library that no watch will show.
     Counting it as finished put the green "On Garmin" pill on the card for a
     session that never reached the calendar - and the only place the athlete
-    could have learned that was `runspector doctor`."""
+    could have learned that was `runspector doctor`.
+
+    R1-01A R4-AH-04 (was `..._is_finished_by_a_resume`, which asserted that a
+    resume schedules it after a ConnectionError): the error is only a
+    class-name hint, Garmin may have filed the entry. It is not done, it is
+    not pending, the summary says it is unclear, and a resume sends no
+    second scheduling. A resume of a session for which NO scheduling was
+    sent is `test_a_resume_gives_every_uploaded_session_its_day`."""
     from runspector import plan
 
     class NoCalendar(FakeGarmin):
@@ -1693,21 +1702,20 @@ def test_uploaded_but_never_scheduled_is_not_done_and_is_finished_by_a_resume(st
     first = owner_apply(store, down, p["id"], today=today)
 
     assert plan.workouts_of(first) == [900001], "the session IS in the library"
-    assert plan.pending_of(first) == 1, "...and it is not done"
-    assert "NOT scheduled" in plan.describe_result(first)
-    assert "apply the proposal again" in plan.describe_result(first)
+    # R1-01A R4-AH-04: not done, and not pending either - unclear.
+    assert not first["items"][0]["schedule_id"], "...and it is not done"
+    assert plan.pending_of(first) == 0 and first["items"][0].get("schedule_unknown") is True
+    assert "is unclear" in plan.describe_result(first)
+    assert "apply the proposal again" not in plan.describe_result(first)
+    assert "Still NOT on Garmin" not in plan.describe_result(first)
 
-    # The resume gives it a day instead of uploading it a second time.
-    # R1-01A: Garmin still holds the workout exactly as it was uploaded. The
-    # patch reads it back and checks it against the spec before giving it a
-    # day, so a hand-written stub of it (name and id only) is refused.
+    # A resume neither uploads it again nor sends a second scheduling.
     fake = FakeGarmin()
     fake.data["library"] = dict(down.data["library"])
     second = owner_apply(store, fake, p["id"], today=today)
-    assert plan.pending_of(second) == 0, second
     assert plan.workouts_of(second) == [900001], "no second upload"
-    assert second["items"][0]["schedule_id"]
-    assert "scheduled for" in plan.describe_result(second)
+    assert not second["items"][0]["schedule_id"] and not fake.data.get("schedule"), second
+    assert "is unclear" in plan.describe_result(second)
 
 
 # ── every step that takes a claim, raced ────────────────────────────────────
@@ -1790,9 +1798,15 @@ def test_every_claimed_step_of_an_apply_happens_exactly_once(store, today, monke
         p = plan.propose(store, "easy", duration_min=40, replaces=[777], today=today)
 
     else:                                   # scheduling, on a resume
+        # R1-01A R4-AH-04: uploaded, and NO scheduling sent (the read-back
+        # before the day fails) - the state a resume finishes. A scheduling
+        # refused at connect is no longer retried (AH-04).
         class NoCalendar(FakeGarmin):
+            def get_workout_by_id(self, workout_id):
+                raise ConnectionError("gateway")
+
             def schedule_workout(self, workout_id, date_str):
-                raise ConnectionError("calendar is down")
+                raise AssertionError("no scheduling is sent while the read-back fails")
 
         p = plan.propose(store, "vo2max", distance_km=10, today=today)
         down = NoCalendar()
@@ -1964,8 +1978,11 @@ def test_a_lost_answer_to_scheduling_never_schedules_the_session_twice(store, to
     assert store.unresolved_claims(), "doctor must ask the athlete to look at the calendar"
 
 
-def test_a_refused_scheduling_call_is_still_retried(store, today, monkeypatch):
-    """The counterpart: a 4xx placed nothing, so the next apply may try again."""
+def test_a_refused_scheduling_call_is_not_sent_again_on_a_status_hint(store, today, monkeypatch):
+    """R1-01A R4-AH-04 (was `test_a_refused_scheduling_call_is_still_retried`,
+    which asserted the retry): a 4xx is a status HINT that nothing was
+    placed, not proof - Garmin can file the entry and answer badly. The
+    scheduling is not sent a second time; the session is reported unclear."""
     from runspector import plan
 
     class Refusing(FakeGarmin):
@@ -1987,9 +2004,12 @@ def test_a_refused_scheduling_call_is_still_retried(store, today, monkeypatch):
     monkeypatch.setattr(garmin, "login", lambda tokenstore=None: fake)
     pid = tools.propose_workout(store, "easy", distance_km=8).split("proposal ")[1].split()[0]
     owner_tool_apply(store, pid)
-    owner_tool_apply(store, pid)
-    assert len(fake.data.get("schedule", {})) == 1
-    assert plan.read(pid)["items"][0]["schedule_id"]
+    out = owner_tool_apply(store, pid)
+    assert Refusing.calls == 1, "sent once, never again"              # R1-01A R4-AH-04
+    assert len(fake.data.get("schedule", {})) == 0
+    item = plan.read(pid)["items"][0]
+    assert item["schedule_id"] is None and item.get("schedule_unknown") is True
+    assert "is unclear" in out and "NOT scheduled" not in out, out
 
 
 def test_a_proposal_for_a_day_that_has_passed_is_not_applied(store, today, monkeypatch):
@@ -2351,11 +2371,18 @@ def test_an_apply_killed_while_the_upload_was_on_the_wire_never_uploads_it_again
 
 
 def test_a_resume_gives_every_uploaded_session_its_day(store, today):
+    """R1-01A R4-AH-04: the first apply uploads and then sends NO scheduling
+    (the read-back before the day fails), so nothing can be on the calendar.
+    A scheduling refused at connect (the setup before) is no longer retried
+    (AH-04): that is not a state a resume may finish. Assertions unchanged."""
     from runspector import plan
 
-    class NoCalendar(FakeGarmin):
+    class NoCalendar(FakeGarmin):                    # R1-01A R4-AH-04
+        def get_workout_by_id(self, workout_id):
+            raise ConnectionError("gateway")
+
         def schedule_workout(self, workout_id, date_str):
-            raise ConnectionError("calendar is down")
+            raise AssertionError("no scheduling is sent while the read-back fails")
 
     p = _week(store, today)
     down = NoCalendar()

@@ -278,8 +278,9 @@ def cmd_doctor(args) -> int:
     else:
         check(f"proposals: {open_n} waiting for a yes, {len(half)} applied only in part",
               not half,
-              "apply them again to add what is missing - what is already on Garmin is not "
-              "written twice: " + ", ".join(p["id"] for p in half[:3]), fatal=False)
+              "apply them again to add what is missing - a step whose outcome Garmin did not "
+              "confirm is not counted as missing and is not sent again (R1-01A AH-04): "
+              + ", ".join(p["id"] for p in half[:3]), fatal=False)
         if orphans:
             check(f"{len(orphans)} uploaded workout(s) sit in your Garmin library "
                   f"without a day", False,

@@ -188,7 +188,10 @@ SCHEDULE = [
     pytest.param(("answer", "OK"), "unknown", id="truthy-string"),
     pytest.param(("answer", None), "unknown", id="falsy-None"),
     pytest.param(("answer", {}), "unknown", id="falsy-dict"),
-    pytest.param("raise_before", "released", id="exception-before-send"),
+    # R1-01A R4-AH-04: a refused connection is only a class-name hint, not
+    # proof - the claim is KEPT (was "released", a retry); nothing is
+    # scheduled again although, here, nothing was filed.
+    pytest.param("raise_before", "kept", id="exception-before-send"),
     pytest.param("raise_after", "unknown", id="exception-after-send"),
 ]
 
@@ -203,7 +206,15 @@ def test_schedule_response_classes(store, today, mode, claim):
     assert _ops(store, pid, "upload") == ["confirmed"] and _ops(store, pid, "schedule") == ["unknown"]
     assert not it.get("schedule_id")
     on_day = _on_day(fake, day)
-    if claim == "released":
+    if claim == "kept":                                          # R1-01A R4-AH-04
+        assert on_day == [] and _claims(store, pid)[SCHED] == "unknown"
+        assert it["schedule_unknown"] is True
+        fake.data["m_schedule"] = None
+        owner_apply(store, fake, pid, today=today)             # never scheduled again
+        assert _calls(fake, "schedule") == 1 and _calls(fake, "upload") == 1
+        assert _on_day(fake, day) == [] and _ops(store, pid, "schedule") == ["unknown"]
+        assert day.isoformat() in plan.read(pid, store)["uncertain_days"]
+    elif claim == "released":
         assert on_day == [] and SCHED not in _claims(store, pid)
         fake.data["m_schedule"] = None
         owner_apply(store, fake, pid, today=today)             # a proven no-op may retry

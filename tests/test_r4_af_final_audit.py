@@ -354,9 +354,18 @@ def test_af02_an_entry_found_gone_earlier_in_the_same_apply_withholds_its_group(
 def test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day(store, today):
     """Control (N-3): W2's cancellation was attempted and refused in an
     earlier apply; a later apply withholds it (W1's target changed). It was
-    attempted, so it holds another change's session on its day."""
+    attempted, so it holds another change's session on its day.
+
+    R1-01A R4-AH-03: W2 is listed FIRST, so it is the entry tried and
+    refused. Listed second (as before), it is no longer sent at all once W1
+    was refused in the same apply (AH-03) - the premise "attempted" needs it
+    first. The assertions are unchanged."""
     fake = _Cancel()
-    day, w1, sid1, day2, w2, sid2, swap = _two_entry_swap(store, today, fake)
+    day, w1, sid1 = _place(store, today, fake, 2)
+    day2, w2, sid2 = _place(store, today, fake, 3)
+    swap = plan.propose(store, "easy", duration_min=30, day=day, today=today,
+                        replaces=[sid2, sid1])                      # R1-01A R4-AH-03
+    assert [r["schedule_id"] for r in swap["replaces"]] == [sid2, sid1]
     fake.data["mode"] = "refuse_conn"
     owner_apply(store, fake, swap["id"], today=today)
     fake.data["mode"] = None
@@ -364,7 +373,7 @@ def test_af02_a_withheld_entry_that_was_refused_before_still_holds_its_day(store
     _sync_mirror(store, fake, today)
     owner_apply(store, fake, swap["id"], today=today)
     r = plan.read(swap["id"], store)["replaces"]
-    assert r[1].get("withheld") is True and _on_day(fake, day2) == [w2]
+    assert r[0].get("withheld") is True and _on_day(fake, day2) == [w2]    # R1-01A R4-AH-03
     b = _add(store, today, day2)
     fake.data["calls"] = {}
     ob = owner_apply(store, fake, b["id"], today=today)

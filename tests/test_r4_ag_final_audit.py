@@ -52,7 +52,9 @@ def _refused_undo(store, fake, y, d1, d3, n, today):
                 "d3": _on_day(fake, d3), "y_status": plan.read(y, store)["status"]}
     assert observed == {"restores": 0, "d1": [], "d3": [n], "y_status": "applied"}, (
         observed, out.get("error"), out.get("warnings"))
-    assert any("a later change moved it on" in w for w in out.get("warnings") or []), out
+    # R1-01A R4-AH-01: refused WHOLE before anything is written - an error
+    # (was a warning after the take-off loop).
+    assert "a later change moved it on" in (out.get("error") or ""), out
     return out
 
 
@@ -311,11 +313,12 @@ class _RefuseOnce(_Cancel):
         return super().schedule_workout(workout_id, date_str)
 
 
-def test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed(store, today):
-    """The apply retries a scheduling refused at connect (class-name hint);
-    every undo still counts the attempt as unconfirmed. The apply's text says
-    it is not proven, so the card does not say "NOT scheduled - apply again"
-    next to "may still hold a session" without qualification."""
+def test_ag03_ah04_a_refused_connection_scheduling_is_never_sent_again(store, today):
+    """R1-01A R4-AH-04 (supersedes the AG-03 pin, which asserted the retry):
+    a scheduling refused at connect is only a class-name hint, never proof
+    that nothing was filed. The claim stays `unknown`, the session is not
+    pending, a second apply sends NO scheduling, and every reading agrees -
+    the apply's text, the summary, the card and both undos."""
     fake = _RefuseOnce()
     day, w1, sid1 = _place(store, today, fake, 2)
     a = plan.propose_change(store, [{"schedule_id": sid1, "action": "remove"}], today=today)
@@ -324,19 +327,24 @@ def test_ag03_a_refused_connection_scheduling_is_retried_but_stays_unconfirmed(s
     fake.data["refuse_next_schedule"] = True
     ob = owner_apply(store, fake, b["id"], today=today)
     assert ob["items"][0]["schedule_id"] is None and _on_day(fake, day) == []
-    told = [x for x in ob.get("warnings") or [] if "NOT scheduled" in x]
-    assert told and all("as far as this app can confirm" in x and "not proven" in x
-                        and "look at" in x for x in told), told
-    view = server._proposal_view(plan.read(b["id"], store), b["id"])
+    text = " ".join(ob.get("warnings") or [])
+    assert "NOT scheduled" not in text and "apply the proposal again" not in text, text
+    assert f"whether it is on {day.isoformat()} is unclear" in text and "not sent again" in text
+    rb = plan.read(b["id"], store)
+    assert plan.pending_of(rb, today) == 0 and rb["items"][0].get("schedule_unknown") is True
+    summary = plan.describe_result(rb)
+    assert "NOT scheduled for" not in summary and "Still NOT on Garmin" not in summary, summary
+    view = server._proposal_view(rb, b["id"])
     assert view["uncertain_days"] == [day.isoformat()]
     ev = _events(store, b["id"], "schedule")
     assert ev[0]["evidence"]["failure"] == {"class": "ConnectionRefusedError", "nothing_sent": False}
-    ob = owner_apply(store, fake, b["id"], today=today)             # retried: placed
-    assert _on_day(fake, day) == [ob["items"][0]["workout_id"]], ob
+    fake.data["calls"] = {}
+    ob = owner_apply(store, fake, b["id"], today=today)             # NOT retried
+    assert _calls(fake, "schedule") == 0 and _on_day(fake, day) == [], ob
+    assert [e["outcome"] for e in _events(store, b["id"], "schedule")] == ["unknown"]
     ub = owner_undo(store, fake, b["id"], today=today)
-    assert _on_day(fake, day) == []
     assert plan.read(b["id"], store)["status"] != "undone"            # never terminal
-    assert any("may still hold a session" in x for x in ub.get("warnings") or []), ub
+    assert "may still hold a session" in (ub.get("error") or ""), ub
     fake.data["calls"] = {}
     ua = owner_undo(store, fake, a["id"], today=today)
     assert ua.get("error") and "(outcome unknown)" in ua["error"] and _calls(fake, "restore") == 0

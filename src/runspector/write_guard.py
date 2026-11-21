@@ -645,14 +645,56 @@ def removable(store, schedule_id, workout_id):
     return any(json.loads(r['evidence']).get('provider_schedule_id')==int(schedule_id)
                and json.loads(r['evidence']).get('workout_id')==wid for r in receipts)
 
+def foreign_cancellation_open(store,schedule_id,proposal_id):
+    """Read-only (R1-01A AH-01): True when ANOTHER proposal's apply-side
+    cancellation of calendar entry `schedule_id` is 'unknown' and not
+    superseded by a later confirmed cancellation of that id, unless its
+    recorded failure is a `Denied` that proves nothing was cancelled. A
+    class-name hint (`nothing_sent` without `Denied`) does NOT settle it: the
+    entry may or may not have come off. The same reading as
+    `plan._moved_on_by`, so an undo neither puts the old entry back nor takes
+    its own session off on the assumption that it came off (or stayed)."""
+    try:
+        sid=int(schedule_id)
+    except (TypeError,ValueError):
+        return False
+    with store._conn() as c:
+        if not c.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                         "AND name='writer_events'").fetchone():
+            return False
+        rows=list(c.execute("SELECT seq,proposal,action,outcome,evidence FROM writer_events "
+                            "WHERE operation='unschedule' ORDER BY seq"))
+    open_=False
+    for r in rows:
+        try:
+            ev=json.loads(r['evidence'] or '{}')
+        except ValueError:
+            ev={}
+        if not isinstance(ev,dict) or ev.get('schedule_id')!=sid:
+            continue
+        if r['outcome']=='confirmed':
+            open_=False
+        elif r['outcome']=='unknown' and r['action']=='apply' and r['proposal']!=proposal_id:
+            f=ev.get('failure')
+            proven=isinstance(f,dict) and f.get('nothing_sent') is True and f.get('class')=='Denied'
+            open_=open_ or not proven
+    return open_
+
 def owner_target(client,schedule_id):
-    store,pid,_,_,today=_current_permit('native cancellation bypass')
+    store,pid,action,_,today=_current_permit('native cancellation bypass')
     from . import plan,garmin
     # R3-01: no blind retry. A cancellation of this entry whose outcome is
     # still open is not sent again - before any read, nothing is sent.
     if cancellation_unresolved(store,schedule_id):
         raise AmbiguousOutcome('an earlier cancellation of this calendar entry has an unknown '
                                'outcome; not sent again - operator reconciliation required')
+    # R1-01A AH-01: an undo does not take its own session off while another
+    # change's cancellation of it is open - even one a class-name hint calls
+    # harmless (`foreign_cancellation_open`, the reading `_moved_on_by` uses).
+    if action=='undo' and foreign_cancellation_open(store,schedule_id,pid):
+        raise AmbiguousOutcome('another change\'s cancellation of this calendar entry has an '
+                               'unknown outcome; not taken off by this undo - operator '
+                               'reconciliation required')
     p=plan.read(pid,store)
     expected={int(i['schedule_id']):i.get('workout_id') for i in p['items'] if i.get('schedule_id')}
     expected.update({int(r['schedule_id']):r.get('workout_id') for r in p.get('replaces',[])})
