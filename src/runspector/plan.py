@@ -756,6 +756,7 @@ def _reconcile(store: Store, p: dict) -> dict:
         # or entries say afterwards makes the proposal executable again.
         p["status"] = "undone"
         p.pop("uncertain_days", None)
+        p.pop("interrupted_undo", None)
         return p
     # R1-01A review C/J: the days that may still hold a session of this
     # proposal unseen, for every surface that reads it (card, strip, route) -
@@ -765,6 +766,13 @@ def _reconcile(store: Store, p: dict) -> dict:
         p["uncertain_days"] = days
     else:
         p.pop("uncertain_days", None)
+    # R1-01A R4-T3-notice: an unfinished undo (AJ-01, UNRESOLVED), derived
+    # from the ledger on every reconciled read - transient, never saved.
+    cut = interrupted_undo(store, p)
+    if cut:
+        p["interrupted_undo"] = cut
+    else:
+        p.pop("interrupted_undo", None)
     # R1-01A review O: and whether a put-back may have happened unseen, which
     # holds the replacement back (`_held_by_unclear_restore`).
     if p.get("id") and _put_back_unresolved(store, p["id"]):
@@ -855,6 +863,55 @@ def item_effects(store: Store, p: dict, idx: int) -> dict:
     elif held or _held_by_unclear_restore(p, idx):
         out["dependent"] = "unresolved"
     return out
+
+
+def interrupted_undo(store: Store, p: dict) -> list[dict]:
+    """R1-01A R4-T3-notice (AJ-01 / T3 stays UNRESOLVED): READ-ONLY. The
+    sessions of `p` that an undo of `p` took off Garmin while `p` is still
+    `applied` - the undo did not finish (its terminal save never landed, or
+    it ended part way). Evidence, all existing: the LAST confirmed calendar
+    event of the session's workout in the writer ledger is a confirmed
+    `unschedule` written under an `undo` approval of this proposal, and the
+    session is not placed now. Writes nothing; changes no decision of
+    `apply` or `undo` - only what the surfaces say and offer."""
+    if p.get("undone_at") or p.get("status") != "applied" or not p.get("id"):
+        return []
+    want = {int(it["workout_id"]): i for i, it in enumerate(p.get("items") or [])
+            if isinstance(it.get("workout_id"), int) and not _is_placed(it)
+            and not it.get("placed_unrecorded")}
+    if not want:
+        return []
+    last: dict[int, dict] = {}
+    for e in _ledger_rows(store, "operation IN ('schedule','unschedule') AND outcome='confirmed'"):
+        try:
+            wid = int(e["evidence"].get("workout_id"))
+        except (TypeError, ValueError):
+            continue
+        if wid in want:
+            last[wid] = e
+    out = []
+    for wid, idx in sorted(want.items(), key=lambda x: x[1]):
+        e = last.get(wid)
+        if e and e["operation"] == "unschedule" and e["action"] == "undo" \
+                and e["proposal"] == p["id"]:
+            it = p["items"][idx]
+            out.append({"index": idx, "day": str(it.get("day") or "")[:10],
+                        "name": str((it.get("spec") or {}).get("name") or "session")[:80],
+                        "workout_id": wid})
+    return out
+
+
+def interrupted_undo_words(p: dict) -> str:
+    """The one sentence every surface uses for `interrupted_undo` - names the
+    sessions, gives no advice to write."""
+    cut = [x for x in (p.get("interrupted_undo") or []) if isinstance(x, dict)]
+    if not cut:
+        return ""
+    names = ", ".join(f"{x.get('day')} \"{x.get('name')}\"" for x in cut)
+    return (f"An undo of this change did not finish: it took {names} off Garmin, and the "
+            f"change was not closed (R1-01A AJ-01, an open finding). That is not a missing "
+            f"session: it is not counted as missing and not offered again. Check Garmin "
+            f"Connect.")
 
 
 def _derive_item_evidence(store: Store, p: dict) -> None:
@@ -1252,8 +1309,9 @@ def _finish(store: Store, proposal_id: str, local: dict, warnings: list[str], *,
         fresh.pop("uncertain_days", None)
     if fresh.get("status") == "applied" and not fresh.get("applied_at"):
         fresh["applied_at"] = _now().isoformat(timespec="seconds")
-    # T5: derived on every read (`item_effects`) - never saved as state.
-    saved = {k: v for k, v in fresh.items() if k != "effects"}
+    # T5: derived on every read (`item_effects`) - never saved as state; nor
+    # the R4-T3-notice (`interrupted_undo`).
+    saved = {k: v for k, v in fresh.items() if k not in ("effects", "interrupted_undo")}
     paths.write_authority_json(_path(proposal_id), saved, store.path)
     return fresh
 
@@ -3837,9 +3895,21 @@ def pending_of(p: dict, today: date | None = None) -> int:
     ended `NOT_REMOVED` (`refused_items`): it can no longer be made as
     approved, an apply would refuse it again, and only a new change can have
     it. A hold by ANOTHER proposal's removal is not final (RV4-10): counted.
-    R1-01A AJ-01: nor one of an undone proposal, or one its own undo took
-    off (`ITEM_COMPLETE`)."""
+    R1-01A AJ-01: nor one of an undone proposal (`ITEM_COMPLETE`). One that
+    an undo of this proposal took off while the proposal stays `applied`
+    (AJ-01, UNRESOLVED) IS counted here - an apply would put it back; the
+    surfaces do not offer it (`interrupted_undo`, `offered_pending_of`)."""
     return item_states(p, today).count(ITEM_CONTINUE)
+
+
+def offered_pending_of(p: dict, today: date | None = None) -> int:
+    """R1-01A R4-T3-notice: what the card and `doctor` may offer to add -
+    `pending_of` without the sessions an unfinished undo of this proposal
+    took off (`interrupted_undo`). Display only: `apply` is unchanged."""
+    cut = {int(x["index"]) for x in (p.get("interrupted_undo") or [])
+           if isinstance(x, dict) and isinstance(x.get("index"), int)}
+    return sum(1 for i, st in enumerate(item_states(p, today))
+               if st == ITEM_CONTINUE and i not in cut)
 
 
 def _refused(it: dict, proposal_id: str | None, stuck_by=()) -> bool:
@@ -4065,7 +4135,10 @@ def describe_result(p: dict) -> str:
         lines.append(f"Unclear on Garmin: {lost_up} upload(s) without a settled answer - Garmin "
                      f"may have created them; they are not sent again. Look in your Garmin "
                      f"library.")
-    still = pending_of(p)
+    cut_words = interrupted_undo_words(p)
+    if cut_words:
+        lines.append(cut_words)
+    still = offered_pending_of(p)
     if still and p.get("status") == "applied":
         # R1-01A AH-04: counted here only what was never sent or is proven
         # not placed (`pending_of` leaves out every unclear step).

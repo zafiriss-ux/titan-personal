@@ -169,3 +169,6 @@ def test_aj01_unresolved_pinned_adapter_an_undo_never_confirms_a_cancellation(
     if kind != "change_applied_earlier":
         assert cancels_before == [], cancels_before
     assert "no safe way to take a calendar entry off" in str(u.get("error")), u
+    # R1-01A R4-T3-notice: with the pinned adapter nothing changes - there is
+    # no undo-side cancellation, so no notice.
+    assert "interrupted_undo" not in after and plan.interrupted_undo(store, after) == []

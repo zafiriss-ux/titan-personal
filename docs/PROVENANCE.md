@@ -243,6 +243,14 @@ sealed before them cannot execute.
   `R1-01A R4-AJ-nn` / `R1-01A R4-T2` / `R1-01A R4-T4`, listed in the
   register; inventory.
 
+- The commit after `a4f8ef7`: R4-T3-notice (Owner-approved, one targeted
+  correction; AJ-01 stays UNRESOLVED): `plan.interrupted_undo` (read-only,
+  derived from the ledger, never saved), `describe_result`,
+  `offered_pending_of`, `cli.py` `doctor`, the view in
+  `web/server.py`, `web/static/cards.js`, `web-tests/cards.test.mjs`;
+  tests in `tests/test_r4_aj_final_audit.py`, `tests/test_r4_aj_sigkill.py`,
+  `tests/test_r4_aj01_unresolved.py`; register, WRITER_CONTRACTS,
+  inventory.
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 

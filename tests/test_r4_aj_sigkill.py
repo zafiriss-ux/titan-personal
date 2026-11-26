@@ -378,7 +378,8 @@ def window_probe():
             "pending": plan.pending_of(r, today), "on_day": _on_day(fake, day),
             "describe": plan.describe_result(r), "doctor": buf.getvalue(),
             "view": {k: view.get(k) for k in ("status", "pending", "placed", "unknown",
-                                              "can_undo", "uncertain_days")},
+                                              "can_undo", "uncertain_days", "interrupted_undo",
+                                              "interrupted_undo_text", "offered_pending")},
             "changes": [x.get("id") for x in plan.changes_on_calendar(store)],
             "undo_grant": gstate}
 
@@ -662,9 +663,12 @@ def test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate(home, k
     - a fresh owner undo: addition takes the one session off again and
       closes; change is refused, nothing written.
 
-    THE LIMITATION, pinned as it is: the surfaces describe the window as an
-    applied proposal with 1 session still to add - none of them says that an
-    undo took it off."""
+    R1-01A R4-T3-notice (Owner-approved correction): the surfaces name the
+    unfinished undo and the session it took off - the API view
+    (`interrupted_undo`, `offered_pending` 0), `describe_result` and
+    `doctor` - and none says "still to add" or advises applying or undoing
+    again (the card: web-tests). Was: an applied proposal with 1 session
+    still to add, and `doctor` "apply them again"."""
     _run(home, "setup_applied", kind)
     _run(home, "undo_kill_in_window", rc=-signal.SIGKILL)
     s = _run(home, "window_probe")
@@ -677,11 +681,27 @@ def test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate(home, k
         got = dict(s[k])
         assert got.pop("status") == "blocked" and "used" in got.pop("error"), (k, s[k])
         assert got == zero, (k, s[k])
-    assert "undone" not in s["describe"].lower(), s["describe"]
-    assert s["view"]["status"] == "applied" and s["view"]["pending"] == 1, s["view"]
-    assert s["pending"] == 1 and "applied only in part" in s["doctor"], s
+    assert "undone and closed" not in s["describe"].lower(), s["describe"]
+    # R1-01A R4-T3-notice: was `"applied only in part" in doctor` and (addition)
+    # `"Still NOT on Garmin: 1 session(s)" in describe`. `pending_of` (what an
+    # apply would add) is unchanged; nothing offers it.
+    v = s["view"]
+    assert v["status"] == "applied" and v["pending"] == 1 and v["offered_pending"] == 0, v
+    assert s["pending"] == 1, s
+    new_name = "Easy run 30 min"
+    assert [x["name"] for x in v["interrupted_undo"]] == [new_name], v
+    assert v["interrupted_undo"][0]["day"] == ctx["day"], v
+    for where, text in (("describe", s["describe"]), ("view", v["interrupted_undo_text"]),
+                        ("doctor", s["doctor"])):
+        assert "An undo of this change did not finish" in text, (where, text)
+        assert f'{ctx["day"]} "{new_name}"' in text and "AJ-01" in text, (where, text)
+    for where, text in (("describe", s["describe"]), ("doctor", s["doctor"])):
+        low = text.lower()
+        assert "still not on garmin" not in low and "apply them again" not in low, (where, text)
+        assert "apply this proposal again" not in low and "undo it again" not in low, (where, text)
+        assert "schedule them in garmin connect" not in low, (where, text)
+    assert "applied only in part" in s["doctor"] and "0 applied only in part" in s["doctor"], s
     if kind == "addition":
-        assert "Still NOT on Garmin: 1 session(s)" in s["describe"], s["describe"]
         fa = s["fresh_apply"]
         assert (fa["uploads"], fa["schedules"], fa["cancels"], fa["restores"]) == (0, 1, 0, 0), s
         assert len(fa["on_day"]) == 1 and not fa["error"], s

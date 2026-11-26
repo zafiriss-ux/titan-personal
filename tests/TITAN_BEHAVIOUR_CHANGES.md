@@ -1100,14 +1100,46 @@ final audit checks them independently.
    `can_restore_safely` turn true. `::test_aj01_unresolved_guard_fires_when_the_adapter_gains_a_cancellation`
    proves the guard fires.
 5. **Surfaces.** No test name calls it fixed (`test_aj01_unresolved_*`).
-   What the surfaces say IN the window (capable double only), pinned as it
-   is by the window test: the proposal reads `applied`; `describe_result`
-   "Still NOT on Garmin: 1 session(s) - apply this proposal again" (addition);
-   the API view `pending` 1; `doctor` "1 applied only in part -> apply them
-   again". None says "undone"; none says that an undo took the session off.
-   **Not shown:** that no surface hides the limitation in that window - they
-   describe it as a partly applied proposal. With the pinned adapter the
-   window is never entered (1, 4), so no surface ever shows it there.
+   At `a4f8ef7` the surfaces described the window as a partly applied
+   proposal ("Still NOT on Garmin: 1 session(s) - apply this proposal
+   again", `doctor` "applied only in part -> apply them again"). Corrected
+   by the Owner-approved R4-T3-notice (below): the card, the API and
+   `doctor` name the unfinished undo and the session it took off, and none
+   advises applying or undoing again. With the pinned adapter the window is
+   never entered (1, 4), so nothing changes there.
+
+### R4-T3-notice: the unfinished undo is named (Owner-approved, 2026-11-22)
+
+AJ-01 stays UNRESOLVED. `plan.interrupted_undo` derives, on every
+reconciled read and from existing evidence only, the sessions an undo of
+this proposal took off while it stays `applied`: the last confirmed
+calendar event of the session's workout in the ledger is that undo's
+confirmed `unschedule`, and the session is not placed now. It is transient
+(`_finish` never saves it, like `effects`); no row, column, flag or file
+field; `apply`, `undo`, the guard and every write path are unchanged
+(`pending_of` too - an apply would still put the session back). The
+surfaces: `describe_result` and `doctor` say "An undo of this change did not
+finish: it took <day> "<name>" off Garmin ... (R1-01A AJ-01, an open
+finding) ... not offered again. Check Garmin Connect"; `doctor` adds that
+nothing in the app repairs it and points to the Owner's decision and the
+reconciliation path; the API view carries `interrupted_undo`,
+`interrupted_undo_text` and `offered_pending` (`pending_of` without those
+sessions); the card shows the line and a "Undo did not finish · open
+finding" pill, no apply and no undo button. `doctor` no longer counts such a
+proposal as "applied only in part" and does not list its workout as
+"schedule it in Garmin Connect". It also names a partial undo (an undo that
+ended part way), which the same evidence cannot tell apart. Tests:
+`test_r4_aj_sigkill::test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate[addition,change]`
+(all three surfaces, no retry advice),
+`test_r4_aj_final_audit::test_aj01_unresolved_the_interrupted_undo_notice_writes_nothing[addition,change]`
+(every table and proposal file byte-identical across `plan.read`, the view,
+`describe_result` and `doctor`; the file never carries it),
+`::test_aj01_unresolved_no_notice_after_a_complete_undo_or_a_re_apply`, the
+pinned-adapter test (no notice), web `renderProposal: an unfinished undo is
+named and nothing is offered (R4-T3-notice, AJ-01)`. Changed expectation
+(marked `R1-01A R4-T3-notice`): the window test's surface assertions (was:
+"Still NOT on Garmin: 1 session(s)", "applied only in part"). Mutants, one
+per surface and the derivation, all killed: see the mutation list.
 
 ### T1: the crash boundaries
 
@@ -1165,6 +1197,7 @@ Every changed test keeps the safety assertion it was written for.
 | `test_undo_integrity::test_review_c_web_undo_names_the_uncertain_day_and_is_not_complete` | `R1-01A R4-T2` | day 1 taken off | day 1 stays; `complete` false, the day named, "NOT complete" (unchanged) | same |
 | `test_undo_integrity::test_review_j_the_card_and_strip_keep_an_incomplete_undo_in_view` | `R1-01A R4-T2` | first day off, pending 1 | refused whole, pending 0; the uncertain day in view and in the strip (unchanged) | same |
 | `test_adversarial_review::test_j2_card_render_after_uncertain_undo` | `R1-01A R4-T2` | pending 3 | pending 0; never undone, the uncertain day named (unchanged) | same: the 3 others are no longer taken off, so the card has nothing to put back |
+| `test_r4_aj_sigkill::test_aj01_unresolved_window_no_false_terminal_no_replay_no_duplicate[addition,change]` | `R1-01A R4-T3-notice` | describe "Still NOT on Garmin: 1 session(s)" (addition), doctor "applied only in part" | the notice on the view, describe and doctor; `offered_pending` 0; no "apply again" / "schedule them"; `pending_of` 1 and every grant/effect assertion unchanged | Owner-approved notice |
 | `test_r4_ai_final_audit::test_ai01_addition_is_told_truthfully` | `R1-01A R4-AJ-07` | (as in the AJ-07 row) | | AJ-07 |
 | `test_receipt_and_content::test_r2_02_...` | `R1-01A R4-AJ-04` | (as in the AJ-04 row) | | AJ-04 |
 
@@ -1221,4 +1254,11 @@ round files, both reproductions, `test_cancellation_contract`,
   `AJ1-restored-fill-off`, `AJ1-second-write` (replaced by
   `T3-second-save`), `AJ6-after-loop` / `AJ6-no-left-alone` (replaced by
   the T2 mutants).
-
+- R4-T3-notice (same runner, plus the JavaScript copy): `N-derive-off`
+  (derivation returns nothing), `N-api-drops-notice`, `N-api-offers`
+  (`offered_pending` = `pending_of`), `N-describe-drops-notice`,
+  `N-describe-offers` (the "Still NOT on Garmin ... apply again" line back),
+  `N-doctor-drops-notice`, `N-doctor-offers` ("applied only in part" counts
+  it), `N-doctor-schedule-advice` (its workout listed as "schedule it in
+  Garmin Connect"); card: the notice line and pill dropped, and the card
+  offering `pending` - 8 Python + 2 JavaScript mutants, all KILLED.

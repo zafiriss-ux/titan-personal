@@ -261,9 +261,13 @@ def cmd_doctor(args) -> int:
         store_for_plan = Store()
         unresolved = store_for_plan.unresolved_claims()
         open_n = len(plan.open_proposals(store_for_plan))
-        half = [p for p in (plan.read(f.stem, store_for_plan)
-                            for f in paths.proposals_dir().glob("p-*.json"))
-                if p and p.get("status") == "applied" and plan.pending_of(p)]
+        read_all = [p for p in (plan.read(f.stem, store_for_plan)
+                                for f in paths.proposals_dir().glob("p-*.json")) if p]
+        # R1-01A R4-T3-notice: a session an unfinished undo took off is not
+        # "missing" - never "apply them again" for it (AJ-01, UNRESOLVED).
+        half = [p for p in read_all
+                if p.get("status") == "applied" and plan.offered_pending_of(p)]
+        cut = [p for p in read_all if p.get("interrupted_undo")]
         # From the DATABASE, not from a file: a proposal swept after the TTL
         # takes the only file-side trace of a half-written session with it, and
         # an uploaded workout that never got a day is the one the athlete will
@@ -280,13 +284,22 @@ def cmd_doctor(args) -> int:
                 if (it.get("placed_unrecorded") or it.get("schedule_unknown")) \
                         and isinstance(it.get("workout_id"), int):
                     maybe.setdefault(it["workout_id"], str(it.get("day") or ""))
+        # R1-01A R4-T3-notice: nor one an unfinished undo took off - named
+        # above, never "schedule it" (AJ-01, UNRESOLVED).
+        cut_wids = {x.get("workout_id") for p in cut for x in p.get("interrupted_undo") or []}
         unsched = [w for w in store_for_plan.own_workouts()
-                   if not w["schedule_id"] and w["workout_id"] not in moved]
+                   if not w["schedule_id"] and w["workout_id"] not in moved
+                   and w["workout_id"] not in cut_wids]
         orphans = [w for w in unsched if w["workout_id"] not in maybe]
         perhaps = [w for w in unsched if w["workout_id"] in maybe]
     except Exception as exc:  # noqa: BLE001 — a diagnostic never tracebacks
         check(f"proposals unreadable ({type(exc).__name__})", False, fatal=False)
     else:
+        for p in cut[:3]:
+            check(f"proposal {p['id']}: an undo did not finish", False,
+                  plan.interrupted_undo_words(p) + " Nothing here repairs it: this is the "
+                  "open finding R1-01A AJ-01 (Owner decision); settle it through the "
+                  "reconciliation path, not by applying or undoing again.", fatal=False)
         check(f"proposals: {open_n} waiting for a yes, {len(half)} applied only in part",
               not half,
               "apply them again to add what is missing - a step whose outcome Garmin did not "

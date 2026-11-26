@@ -738,10 +738,13 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
     dead undo's grant writes nothing as an undo or an apply; nothing is
     written without a fresh owner grant; no duplicate on the day
     (`test_r4_aj_sigkill::test_aj01_unresolved_window_...`);
-  - the surfaces in that window describe a partly applied proposal
-    ("apply again", `doctor` "applied only in part"); none says it was
-    undone, and none says an undo took the session off. This is the
-    limitation, disclosed here and in the register.
+  - R4-T3-notice (Owner-approved): the card, the API and `doctor` name the
+    unfinished undo and the session it took off (`plan.interrupted_undo`,
+    derived on read from the undo's confirmed cancellation in the ledger
+    with the proposal still `applied`; never saved, no new state, apply and
+    undo unchanged) and advise no apply or undo; `doctor` points to the
+    Owner's decision and the reconciliation path. It also names a partial
+    undo, which the same evidence cannot tell apart.
 - **AJ-02 / T1: an approval is used once.** `write_guard.controlled` moves
   the grant out of `ready` (its existing `state` column) in the transaction
   that validates it, under the writer lock, before the permit and before

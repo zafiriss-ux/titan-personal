@@ -258,6 +258,88 @@ def test_aj01_unresolved_a_complete_undo_killed_at_its_save_is_not_terminal(stor
         assert (a.get("error") or "").startswith("not complete"), a
 
 
+def _everything(store):
+    """Every row of every table, and every proposal file's bytes."""
+    with store._conn() as c:
+        names = [r["name"] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        rows = {n: sorted(map(tuple, c.execute(f'SELECT * FROM "{n}"')), key=repr)
+                for n in names}
+    files = {f.name: f.read_bytes() for f in sorted(paths.proposals_dir().glob("*.json"))}
+    return rows, files
+
+
+@pytest.mark.parametrize("kind", ["addition", "change"])
+def test_aj01_unresolved_the_interrupted_undo_notice_writes_nothing(store, today, monkeypatch,
+                                                                    kind):
+    """R1-01A R4-T3-notice: the notice is DERIVED on read (the undo's
+    confirmed cancellation in the ledger, the proposal still `applied`).
+    Reading it through every surface - `plan.read`, `interrupted_undo`, the
+    API view, `describe_result`, `doctor` - leaves every table and every
+    proposal file byte-identical, and the file never carries it."""
+    import contextlib
+    import io
+
+    from runspector import cli
+    from runspector.web import server
+    fake = _Cancel()
+    if kind == "addition":
+        day, pid, new = _addition(store, today, fake)
+    else:
+        day, w1, pid, new = _change(store, today, fake)
+    real = paths.write_authority_json
+
+    def w(path, data, db=None):
+        if isinstance(data, dict) and data.get("undone_at"):
+            raise _Die()
+        return real(path, data, db)
+    with monkeypatch.context() as m:
+        m.setattr(paths, "write_authority_json", w)
+        with pytest.raises(_Die):
+            owner_undo(store, fake, pid, today=today)
+    monkeypatch.setattr(paths, "db_path", lambda: store.path)
+    before = _everything(store)
+    r = plan.read(pid, store)
+    cut = plan.interrupted_undo(store, r)
+    view = server._proposal_view(r)
+    text = plan.describe_result(r)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            cli.main(["doctor", "--offline"])
+        except SystemExit:
+            pass
+    assert [x["workout_id"] for x in cut] == [new], cut
+    assert view["interrupted_undo"] and "did not finish" in text and "did not finish" in buf.getvalue()
+    assert _everything(store) == before
+    on_file = json.loads((paths.proposals_dir() / f"{pid}.json").read_text())
+    assert "interrupted_undo" not in on_file and "effects" not in on_file
+
+
+def test_aj01_unresolved_no_notice_after_a_complete_undo_or_a_re_apply(store, today, monkeypatch):
+    """Controls: a complete undo is `undone` - no notice; in the window, a
+    fresh owner apply that puts the session back ends the notice (the
+    ledger's last confirmed event is that scheduling)."""
+    fake = _Cancel()
+    day, pid, new = _addition(store, today, fake)
+    assert owner_undo(store, fake, pid, today=today)["status"] == "undone"
+    assert "interrupted_undo" not in plan.read(pid, store)
+    day2, pid2, new2 = _addition(store, today, fake, offset=5)
+    real = paths.write_authority_json
+
+    def w(path, data, db=None):
+        if isinstance(data, dict) and data.get("undone_at"):
+            raise _Die()
+        return real(path, data, db)
+    with monkeypatch.context() as m:
+        m.setattr(paths, "write_authority_json", w)
+        with pytest.raises(_Die):
+            owner_undo(store, fake, pid2, today=today)
+    assert plan.read(pid2, store)["interrupted_undo"][0]["workout_id"] == new2
+    owner_apply(store, fake, pid2, today=today)
+    assert "interrupted_undo" not in plan.read(pid2, store)
+
+
 def test_aj01_the_undone_state_is_written_once(store, today, monkeypatch):
     """One file save carries the outcome AND `undone_at` - never a save
     without it followed by a second one."""

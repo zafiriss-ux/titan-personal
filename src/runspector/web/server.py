@@ -155,6 +155,14 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
             "item_states": plan.item_states(p)[:14],
             # ...and the per-effect facts behind it (`plan.item_effects`).
             "effects": [e for e in (p.get("effects") or []) if isinstance(e, dict)][:14],
+            # R1-01A R4-T3-notice (AJ-01, UNRESOLVED): sessions an unfinished
+            # undo of this change took off - named, never offered again.
+            "interrupted_undo": [{"day": str(x.get("day") or "")[:10],
+                                  "name": str(x.get("name") or "session")[:80]}
+                                 for x in (p.get("interrupted_undo") or [])[:14]
+                                 if isinstance(x, dict)],
+            "interrupted_undo_text": plan.interrupted_undo_words(p),
+            "offered_pending": plan.offered_pending_of(p),
             # RV4-04: refused (a removal ended NOT_REMOVED) - never offered
             # as an apply; the card says "file a new change".
             "refused": plan.refused_items(p),

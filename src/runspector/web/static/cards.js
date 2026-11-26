@@ -538,7 +538,12 @@ export function renderProposal(p, opts = {}) {
   // "applied" is not the same as "finished": a package whose third upload
   // failed is applied AND has sessions waiting. Showing the pill there took
   // away the only button that could add them.
-  const pending = Number(p.pending || 0);
+  // R1-01A R4-T3-notice (AJ-01, UNRESOLVED): sessions an unfinished undo of
+  // this change took off are not "remaining" - never offered again.
+  const cutList = (Array.isArray(p.interrupted_undo) ? p.interrupted_undo : [])
+    .filter(x => x && typeof x === "object");
+  const pending = cutList.length
+    ? Number(p.offered_pending || 0) : Number(p.pending || 0);
   // An old day Garmin would not take off (nothing happened): another try.
   const retryOff = Number(p.retry_off || 0);
   // R1-01A D4: a confirmed undo closes the proposal - no button writes again.
@@ -576,7 +581,11 @@ export function renderProposal(p, opts = {}) {
   // R1-01A AJ-03/T5: sessions whose outcome Garmin did not settle (the
   // server's one classification) - never counted missing, never offered.
   const unknownN = Number(p.unknown || 0);
-  const warn = (unsure.length
+  const cutLine = cutList.length
+    ? `<div class="note proposal-warn proposal-interrupted-undo">! ${esc(p.interrupted_undo_text
+        || `An undo of this change did not finish: it took ${cutList.map(x =>
+          `${x.day || "?"} "${x.name || "session"}"`).join(", ")} off Garmin.`)}</div>` : "";
+  const warn = cutLine + (unsure.length
     ? `<div class="note proposal-warn proposal-uncertain">! Not complete: ${esc(unsure.join(", "))}
         may still hold a session - check Garmin Connect.</div>`
     : unknownN
@@ -617,7 +626,11 @@ export function renderProposal(p, opts = {}) {
   // A change half done - the old day off, the new session not up - can be
   // tried again AND taken back (review: it offered no way back).
   const tookOff = (change && Number(p.taken_off || 0) > 0) || offOpen;
-  const button = blocked
+  const button = cutList.length && !pending && !retryOff
+    // R1-01A R4-T3-notice: nothing is offered - not the apply that would put
+    // it back, not another undo; the line above says what happened.
+    ? `<span class="pill pill-warn">Undo did not finish · open finding</span>`
+    : blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
     : applied && (unsure.length || unknownN)

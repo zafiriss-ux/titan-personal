@@ -2636,3 +2636,7 @@ tests.test_r4_t4_upload_hint::test_t4_control_a_denied_upload_releases_and_a_ret
 tests.test_r4_t4_upload_hint::test_t4_real_tls_error_after_the_upload_post_is_never_uploaded_again
 tests.test_week_changes::test_a_move_whose_upload_answer_is_unknown_is_not_put_back_on_a_guess
 tests.test_writer_response_matrix::test_upload_response_classes[denied-before-send]
+# 2026-11-22 R4-T3-notice (Owner-approved; AJ-01 stays UNRESOLVED): tests/test_r4_aj_final_audit.py (3). No test renamed.
+tests.test_r4_aj_final_audit::test_aj01_unresolved_no_notice_after_a_complete_undo_or_a_re_apply
+tests.test_r4_aj_final_audit::test_aj01_unresolved_the_interrupted_undo_notice_writes_nothing[addition]
+tests.test_r4_aj_final_audit::test_aj01_unresolved_the_interrupted_undo_notice_writes_nothing[change]

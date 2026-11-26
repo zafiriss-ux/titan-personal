@@ -839,3 +839,27 @@ test("renderProposal: an unknown outcome is never offered or counted (T5/T4)", a
   assert.match(week, /1 of 3 on Garmin/);
   assert.match(week, /Put the remaining 1 on watch/);
 });
+
+test("renderProposal: an unfinished undo is named and nothing is offered (R4-T3-notice, AJ-01)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  // The view in the AJ-01 window: applied, `pending` 1 (what an apply would
+  // add), `offered_pending` 0, the session the undo took off named.
+  const text = 'An undo of this change did not finish: it took 2026-06-12 "Easy run 30 min" off '
+    + "Garmin, and the change was not closed (R1-01A AJ-01, an open finding).";
+  const win = { id: "p-20261122-040000-ab12", status: "applied", days: 1, pending: 1,
+    offered_pending: 0, refused: 0, workouts: [900001], day: "2026-06-12", preview: "…",
+    warnings: [], unknown: 0, placed: 0, can_undo: true,
+    interrupted_undo: [{ day: "2026-06-12", name: "Easy run 30 min" }],
+    interrupted_undo_text: text };
+  const html = renderProposal(win, {}).split(/\s+/).join(" ");
+  assert.match(html, /An undo of this change did not finish: it took 2026-06-12 &quot;Easy run 30 min&quot;|An undo of this change did not finish: it took 2026-06-12 "Easy run 30 min"/);
+  assert.match(html, /AJ-01/);
+  assert.match(html, /Undo did not finish · open finding/);
+  assert.doesNotMatch(html, /data-apply=|data-undo=|Put the remaining|pill-ok|On Garmin ·/);
+  assert.doesNotMatch(html, /apply (this proposal |it )?again|still to add/i);
+  // Control: the same proposal without the notice offers the remaining one.
+  const plain = renderProposal({ ...win, interrupted_undo: [], interrupted_undo_text: "" }, {})
+    .split(/\s+/).join(" ");
+  assert.match(plain, /Put the remaining 1 on watch/);
+  assert.doesNotMatch(plain, /did not finish/);
+});
