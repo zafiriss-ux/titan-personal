@@ -258,6 +258,11 @@ sealed before them cannot execute.
   `cli.py` `doctor`, `store.py` `unresolved_claims`,
   `web/static/cards.js`, `web-tests/cards.test.mjs`; new
   `tests/test_r4_fa.py`; register, WRITER_CONTRACTS, inventory.
+- The commit after `65c1510`: R4-FA2 (Owner-approved, the last small fix of
+  Stage 1: N1, N2 of the recheck; AJ-01 stays UNRESOLVED): `plan.py`
+  (`unsettled_replaces_of`, `offered_pending_of`), `cli.py` `doctor`, the
+  view in `web/server.py`, `web/static/cards.js`, `web-tests/cards.test.mjs`;
+  tests in `tests/test_r4_fa.py`; register, WRITER_CONTRACTS, inventory.
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 

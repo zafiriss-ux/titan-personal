@@ -163,6 +163,9 @@ def _proposal_view(p: dict, pid: str | None = None) -> dict:
                                  if isinstance(x, dict)],
             "interrupted_undo_text": plan.interrupted_undo_words(p),
             "offered_pending": plan.offered_pending_of(p),
+            # R1-01A R4-FA2 N1: replaced entries whose cancellation or
+            # put-back has an unknown outcome - never offered beside.
+            "unsettled_replaces": plan.unsettled_replaces_of(p),
             # RV4-04: refused (a removal ended NOT_REMOVED) - never offered
             # as an apply; the card says "file a new change".
             "refused": plan.refused_items(p),

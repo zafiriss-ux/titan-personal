@@ -3948,13 +3948,27 @@ def offered_pending_of(p: dict, today: date | None = None) -> int:
     never from `status` - and nothing at all while a session of the
     proposal has an unknown outcome (`ITEM_UNKNOWN`): no surface offers an
     apply beside one. Such a proposal is unresolved, not waiting for a yes
-    (`doctor`)."""
-    if unknown_of(p, today):
+    (`doctor`).
+
+    R1-01A R4-FA2 N1: nor while an entry the proposal replaces has an
+    unknown outcome - its cancellation (`cancel_unresolved`) or its put-back
+    (`put_back_unresolved`) - counted as unknown (`unsettled_replaces_of`)."""
+    if unknown_of(p, today) or unsettled_replaces_of(p):
         return 0
     cut = {int(x["index"]) for x in (p.get("interrupted_undo") or [])
            if isinstance(x, dict) and isinstance(x.get("index"), int)}
     return sum(1 for i, st in enumerate(item_states(p, today))
                if st == ITEM_CONTINUE and i not in cut)
+
+
+def unsettled_replaces_of(p: dict) -> int:
+    """R1-01A R4-FA2 N1: the calendar entries this proposal replaces whose
+    cancellation or put-back has an unknown outcome - the transient
+    `cancel_unresolved` of an entry and `put_back_unresolved` of the
+    proposal, both from `_reconcile`'s ledger read. Counted as unknown by
+    `offered_pending_of`, the card and `doctor`; read-only."""
+    n = sum(1 for r in p.get("replaces") or [] if isinstance(r, dict) and r.get("cancel_unresolved"))
+    return n + (1 if p.get("put_back_unresolved") else 0)
 
 
 def _refused(it: dict, proposal_id: str | None, stuck_by=()) -> bool:

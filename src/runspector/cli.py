@@ -268,7 +268,10 @@ def cmd_doctor(args) -> int:
         # R1-01A R4-FA F1: from the per-item projection, not from `status`: a
         # proposal with a session of unknown outcome is unresolved - never
         # "waiting for a yes", never "apply again".
-        unsettled = [p for p in read_all if p.get("status") != "undone" and plan.unknown_of(p)]
+        # R1-01A R4-FA2 N1: and one whose replaced entry's cancellation or
+        # put-back has an unknown outcome.
+        unsettled = [p for p in read_all if p.get("status") != "undone"
+                     and (plan.unknown_of(p) or plan.unsettled_replaces_of(p))]
         open_n = len([p for p in plan.open_proposals(store_for_plan)
                       if p["id"] not in {u["id"] for u in unsettled}])
         # R1-01A R4-T3-notice: a session an unfinished undo took off is not

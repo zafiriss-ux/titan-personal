@@ -908,3 +908,35 @@ test("renderProposal: an open proposal with an unknown upload offers no apply (R
     item_states: [], uncertain_days: [], can_undo: true }, {}));
   assert.match(removing, /data-apply="p-20261127-090000-ab12"[^>]*>[^<]*Take it off the watch/);
 });
+
+// R1-01A R4-FA2 N1: a replaced entry whose cancellation or put-back has an
+// unknown outcome (`unsettled_replaces`, from `tests/test_r4_fa.py`'s real
+// views) counts as unknown: no apply beside it - for a removal-only change
+// and for a move - and the Unclear pill names the day.
+test("renderProposal: no apply beside a lost cancellation (R4-FA2 N1)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const removal = { id: "p-20261127-100000-ab12", day: "", days: 0, status: "open", change: true,
+    preview: "Takes off the calendar: Tue 2026-06-16 \"Easy\"", workouts: [], pending: 0,
+    offered_pending: 0, placed: 0, unknown: 0, unsettled_replaces: 1, item_states: [],
+    uncertain_days: ["2026-06-16"], refused: 0, can_undo: true, warnings: [],
+    interrupted_undo: [], interrupted_undo_text: "" };
+  const r = flat(renderProposal(removal, {}));
+  assert.doesNotMatch(r, /data-apply=|Take it off the watch|pill-ok/);
+  assert.match(r, /pill pill-warn">Unclear on Garmin · check 2026-06-16</);
+  assert.doesNotMatch(r, /proposal-net/);
+  // Control: the same removal with nothing unsettled is offered.
+  const ok = flat(renderProposal({ ...removal, unsettled_replaces: 0, uncertain_days: [] }, {}));
+  assert.match(ok, /data-apply="p-20261127-100000-ab12"[^>]*>[^<]*Take it off the watch/);
+  // A move: its new session pending; even a view that still counted it as
+  // offered (an older server) offers nothing beside the lost cancellation.
+  const move = { ...removal, days: 1, day: "2026-06-19", pending: 1, offered_pending: 1,
+    item_states: ["safe to continue"], uncertain_days: ["2026-06-20"],
+    preview: "Fri 2026-06-19: Easy run 24 min" };
+  const m = flat(renderProposal(move, {}));
+  assert.doesNotMatch(m, /data-apply=|Put the change on watch|pill-ok/);
+  assert.match(m, /pill pill-warn">Unclear on Garmin · check 2026-06-20</);
+  assert.doesNotMatch(m, /proposal-net/);
+  const mok = flat(renderProposal({ ...move, unsettled_replaces: 0, uncertain_days: [] }, {}));
+  assert.match(mok, /data-apply=/);
+});

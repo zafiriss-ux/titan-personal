@@ -141,7 +141,7 @@ from runspector.store import Store  # noqa: E402
 from runspector.web import server  # noqa: E402
 from test_cancellation_contract import _calls, _Cancel, _claims, _on_day  # noqa: E402
 from test_r4_aj01_unresolved import AJ01_ENABLERS, _production_garmin_module  # noqa: E402
-from test_week_changes import _app  # noqa: E402
+from test_week_changes import _app, _CalendarFake, _the_return_week  # noqa: E402
 
 UNCERTAIN = "external outcome uncertain; reconciliation required before upgrade"
 
@@ -625,3 +625,116 @@ def test_fa_f9_m22b_the_check_fires_for_a_capable_client_from_login(monkeypatch,
     monkeypatch.setattr(prod, "login", capable_login)
     with pytest.raises(AssertionError, match=r"login\(\) builds a client with"):
         _check_login_client(prod, tmp_path)
+
+
+# ── R4-FA2 N1/N2: a replaced entry with an unknown outcome counts as unknown ─
+
+class _LostCancellation(_CalendarFake):
+    """Garmin takes the entry off; the cancellation's answer is lost (the
+    mirror read afterwards fails too). Counts every provider write."""
+
+    def unschedule_workout(self, sid):
+        super().unschedule_workout(sid)
+        if self.data.get("lose_cancel"):
+            self.data["lose_cancel"] = False
+            self.data["calendar_down"] = True
+            raise TimeoutError("read timed out")
+
+    def upload_running_workout(self, w):
+        self.data["writes"] = self.data.get("writes", 0) + 1
+        return super().upload_running_workout(w)
+
+    def schedule_workout(self, workout_id, date_str):
+        self.data["writes"] = self.data.get("writes", 0) + 1
+        return super().schedule_workout(workout_id, date_str)
+
+    def conditional_unschedule_workout(self, sid, wid):
+        self.data["writes"] = self.data.get("writes", 0) + 1
+        return super().conditional_unschedule_workout(sid, wid)
+
+
+def _lost_cancellation(today, edit, sid, day):
+    store = Store()                      # the app's database: `doctor` reads it
+    init_writer(store)
+    monday = _the_return_week(store, today)
+    p = plan.propose_change(store, [edit(monday)], today=today)
+    g = _LostCancellation(schedule={sid: {"workoutId": 4000 + sid, "date": day(monday)}},
+                          calendar_down=False, lose_cancel=True)
+    owner_apply(store, g, p["id"], today=today)
+    g.data["calendar_down"] = False
+    r = plan.read(p["id"], store)
+    assert [x.get("cancel_unresolved") for x in r["replaces"]] == [True], r["replaces"]
+    return store, g, p["id"], r
+
+
+def _removal(today):
+    return _lost_cancellation(today, lambda m: {"schedule_id": 12, "action": "remove"}, 12,
+                              lambda m: (m + timedelta(days=1)).isoformat())
+
+
+def _move(today):
+    return _lost_cancellation(today, lambda m: {"schedule_id": 16, "action": "move",
+                                                "day": (m + timedelta(days=4)).isoformat()}, 16,
+                              lambda m: (m + timedelta(days=5)).isoformat())
+
+
+@pytest.mark.parametrize("kind", ["removal", "move"])
+def test_fa2_n1_a_lost_cancellation_is_never_offered_on_the_api_or_doctor(today, capsys,
+                                                                         monkeypatch, kind):
+    """N1: the cancellation of the entry the change replaces went out and its
+    answer was lost (`cancel_unresolved`). Before R4-FA2 a removal-only
+    change showed "Take it off the watch" and doctor "[ok] 1 waiting for a
+    yes"; a move offered its new session. Now: nothing offered on the API
+    view, doctor names it unresolved, and a press anyway sends nothing."""
+    store, g, pid, r = (_removal if kind == "removal" else _move)(today)
+    view = server._proposal_view(r)
+    assert view["status"] == "open", view
+    assert (view["offered_pending"], view["unsettled_replaces"], view["unknown"]) == (0, 1, 0), view
+    assert view["pending"] == (0 if kind == "removal" else 1), view
+    assert plan.offered_pending_of(r) == 0 and plan.unsettled_replaces_of(r) == 1
+    assert "Still NOT on Garmin" not in plan.describe_result(r)
+    out = _doctor(capsys)
+    assert "proposals: 0 waiting for a yes, 0 applied only in part" in out, out
+    assert f"proposal {pid}: unresolved - an outcome Garmin did not settle" in out, out
+    monkeypatch.setattr(garmin, "login", lambda tokenstore=None: g)
+    g.data["writes"] = 0
+    res, code = owner_click(_app(store), "apply", {"proposal_id": pid})
+    assert g.data["writes"] == 0, "a press beside a lost cancellation wrote to Garmin"
+    assert not res.get("ok"), res
+    if code == 200:
+        assert res["proposal"]["offered_pending"] == 0, res
+
+
+def test_fa2_n1_an_unclear_put_back_counts_as_unknown():
+    """N1, the put-back clause (`put_back_unresolved`, the proposal-level
+    flag `_reconcile` sets from the restore claim and the undo-side
+    scheduling events)."""
+    base = {"id": "p-20261127-090000-ab12", "change": True, "items": [],
+            "replaces": [{"schedule_id": 12, "removed": True, "restored": None}]}
+    assert plan.unsettled_replaces_of(base) == 0
+    assert plan.unsettled_replaces_of({**base, "put_back_unresolved": True}) == 1
+    moved = {**base, "items": [{"day": "2999-01-01", "spec": {}}], "replaces": [
+        {"schedule_id": 16, "removed": True, "restored": None, "for_item": 0}]}
+    assert plan.offered_pending_of(moved) == 1                      # control
+    assert plan.offered_pending_of({**moved, "put_back_unresolved": True}) == 0
+
+
+def test_fa2_n2_a_closed_removal_only_change_with_an_open_cancellation_offers_nothing(today):
+    """N2: a removal-only change stored `undone` by an earlier build while its
+    cancellation outcome is open. It is not terminal (F3); it reads `open`
+    (a removal-only change's status follows its entries) - and with N1
+    nothing is offered: no apply on the view, no approval issued, nothing
+    written."""
+    store, g, pid, _ = _removal(today)
+    raw = paths.read_json(plan._path(pid))
+    raw.update(status="undone", undone_at="2026-11-13T07:00:00+00:00")
+    paths.write_authority_json(plan._path(pid), raw, store.path)
+    after = plan.read(pid, store)
+    assert after["status"] != "undone" and after.get("uncertain_days"), after
+    view = server._proposal_view(after)
+    assert (view["offered_pending"], view["unsettled_replaces"]) == (0, 1), view
+    assert owner_token(store, pid, "apply", today=today) is None
+    g.data["writes"] = 0
+    a = owner_apply(store, g, pid, today=today)
+    assert a["status"] == "blocked" and "closed" in a["error"], a
+    assert g.data["writes"] == 0

@@ -585,12 +585,16 @@ export function renderProposal(p, opts = {}) {
   // R1-01A AJ-03/T5: sessions whose outcome Garmin did not settle (the
   // server's one classification) - never counted missing, never offered.
   const unknownN = Number(p.unknown || 0);
+  // R1-01A R4-FA2 N1: a replaced entry whose cancellation or put-back has
+  // an unknown outcome (the server's `unsettled_replaces`) counts as unknown
+  // for what is offered.
+  const unsettledN = Number(p.unsettled_replaces || 0);
   // R1-01A R4-FA F1: an apply is offered only for sessions the projection
   // offers - and never beside a session with an unknown outcome, whatever
   // the status (an upload whose answer was lost leaves a proposal `open`).
   // A change that only takes sessions off has no session to count: it is
   // offered while it is open.
-  const offerable = unknownN === 0
+  const offerable = unknownN === 0 && unsettledN === 0
     && (pending > 0 || retryOff > 0 || (!counted && p.status !== "applied")
         || (p.change === true && !Number(p.days) && p.status === "open"));
   const cutLine = cutList.length
@@ -645,7 +649,7 @@ export function renderProposal(p, opts = {}) {
     : blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
-    : unknownN > 0 || (applied && unsure.length)
+    : unknownN > 0 || unsettledN > 0 || (applied && unsure.length)
     // R1-01A AI-03: no green "On Garmin" while Garmin did not confirm where a
     // session is (a scheduling, a cancellation or a put-back with an open
     // outcome) - the line above names the day.

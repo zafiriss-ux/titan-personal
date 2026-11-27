@@ -2665,3 +2665,8 @@ tests.test_r4_fa::test_fa_f9_m16_m17_accept_policy_refuses_on_one_open_outcome_a
 tests.test_r4_fa::test_fa_f9_m22b_the_check_fires_for_a_capable_client_from_login
 tests.test_r4_fa::test_fa_f9_m22b_the_client_login_builds_has_no_capability_that_reaches_aj01
 tests.test_r4_fa::test_fa_workers_run_this_tree
+# 2026-11-27 R4-FA2 (Owner-approved last fix of Stage 1: N1, N2 of the recheck of 65c1510; AJ-01 stays UNRESOLVED): tests/test_r4_fa.py (4). No test renamed.
+tests.test_r4_fa::test_fa2_n1_a_lost_cancellation_is_never_offered_on_the_api_or_doctor[move]
+tests.test_r4_fa::test_fa2_n1_a_lost_cancellation_is_never_offered_on_the_api_or_doctor[removal]
+tests.test_r4_fa::test_fa2_n1_an_unclear_put_back_counts_as_unknown
+tests.test_r4_fa::test_fa2_n2_a_closed_removal_only_change_with_an_open_cancellation_offers_nothing

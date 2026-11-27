@@ -858,6 +858,16 @@ unchanged beyond these checks.
   daccbf7 (M03, M05, M24, M16, M17, M22b), has a direct test
   (`tests/test_r4_fa.py`).
 - Backlog, open: F4, F5, F7, F8, O1, O2, O3 (`tests/TITAN_BEHAVIOUR_CHANGES.md`, R4-FA).
+- **R4-FA2 (N1, N2): a replaced entry with an unknown outcome is unknown.**
+  An entry whose cancellation (`cancel_unresolved`) or put-back
+  (`put_back_unresolved`) has an open outcome counts as unknown
+  (`plan.unsettled_replaces_of`) in `offered_pending_of`, the card's
+  `offerable` (the view's `unsettled_replaces`) and `doctor`'s unresolved
+  list: no apply is offered beside it, for a removal-only change and for a
+  move. F3, precisely: a closed non-terminal record reads `applied` - a
+  removal-only change follows its entries and may read `open` - and with
+  N1 nothing of it is offered; every write stays refused (`undone_at`).
+  Backlog: N3 (`tests/TITAN_BEHAVIOUR_CHANGES.md`, R4-FA2).
 
 ## Known limitations found by the R4 review (pre-existing, not changed)
 

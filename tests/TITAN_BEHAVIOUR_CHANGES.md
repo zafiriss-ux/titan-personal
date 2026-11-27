@@ -1338,3 +1338,49 @@ direct ones:
   `offered_pending`; `offerable` ignores unknown (first SURVIVED - killed by
   the then-added "no proposal-net" assertion in the T5/T4 week case);
   removal-only change not offered; the safety note shown with no apply.
+
+## R4-FA2: the last small fix on top of 65c1510 (Owner-approved, 2026-11-27)
+
+Findings: `final-audit-daccbf7/RECHECK-65c1510.md` (N1, N2; N3 context
+only). The final code change of Stage 1. AJ-01 / T3 stays **UNRESOLVED**.
+No new persisted state; `apply`, `undo` and the guard unchanged; the
+reproductions byte-identical.
+
+| Id | Severity (recheck) | Disposition | Change | Tests |
+|---|---|---|---|---|
+| N1 | P1, latent (present in daccbf7) | FIXED | A replaced entry with an unknown outcome - its cancellation (`cancel_unresolved`, per entry) or its put-back (`put_back_unresolved`, the proposal) - counts as unknown in exactly the three places F1 covers: `plan.offered_pending_of` (0 beside one; new read-only count `plan.unsettled_replaces_of`), the card's `offerable` (from the view's new `unsettled_replaces`; the "Unclear on Garmin" pill instead of an apply, for an `open` proposal too) and `doctor`'s unresolved list (never "waiting for a yes"). The API view carries `unsettled_replaces` and the same `offered_pending`. `item_state` / `pending_of` unchanged (what an apply would do is unchanged; it sends nothing beside an open cancellation, as before). | `test_r4_fa::test_fa2_n1_a_lost_cancellation_is_never_offered_on_the_api_or_doctor[removal,move]` (real views, doctor on the app database, an API press writes nothing), `::test_fa2_n1_an_unclear_put_back_counts_as_unknown`; web `renderProposal: no apply beside a lost cancellation (R4-FA2 N1)` |
+| N2 | P3, latent (F3 side path) | FIXED by N1 | A removal-only change stored `undone` by an earlier build with its cancellation open is not terminal (F3) and reads `open` (a removal-only change's status follows its entries); with N1 nothing is offered, no approval is issued, nothing is written. | `test_r4_fa::test_fa2_n2_a_closed_removal_only_change_with_an_open_cancellation_offers_nothing` |
+
+Changed expectations: none (no Python or web test expectation changed;
+marker `R1-01A R4-FA2` reserved).
+
+Note on the recheck's doctor reading for N1: its probe ran `doctor` on the
+app database while the proposal's ledger lived in the test fixture's
+database, so the ledger facts were absent there. The R4-FA2 tests run
+`doctor` on the database that holds the ledger.
+
+### Backlog (open; NOT in scope of R4-FA2)
+
+F4, F5, F7, F8, O1, O2, O3 (above, R4-FA), and from the recheck:
+
+| Id | Severity | What |
+|---|---|---|
+| N3 | P3, latent | An `unknown` upload event with no failure record (a `Denied` raised inside the provider call - no real path produces it) never settles: `_external_uncertain` stays true, the card keeps "a day of this proposal may still hold a session", an undo of it never closes. |
+| N1 (rest) | P3 | `item_state` of a session held by an open cancellation still reads "safe to continue" (the recheck's fourth suggestion; outside the three places). |
+| F1 note | P3, reachable | After a lost first upload with a pending second session, doctor says "nothing of it is sent again" while a fresh apply does upload the never-attempted second session once (correct; the wording is too broad). |
+
+### Mutation (scratch copies; never in the repository)
+
+Each mutant on a copy of the tree, then `tests/test_r4_fa.py` (28 tests;
+unmutated 28 passed) or the web tests (unmutated 163 pass). All 8 KILLED by
+the new direct tests:
+
+- `offered_pending_of` ignores the replaced entries - killed by
+  `test_fa2_n1_..._api_or_doctor[move]`; the cancellation count dropped -
+  `[removal]`, `[move]` and `test_fa2_n2_...`; the put-back count dropped -
+  `test_fa2_n1_an_unclear_put_back_counts_as_unknown`; doctor ignores the
+  replaced entries - `[removal]`, `[move]`; the view's field zero -
+  `[removal]`, `[move]`, `test_fa2_n2_...`.
+- Card: `offerable` without the count, the Unclear branch without it, the
+  count read as 0 - each killed by "renderProposal: no apply beside a lost
+  cancellation (R4-FA2 N1)".
