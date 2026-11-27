@@ -1,0 +1,25 @@
+# Every test the R1 offline gate may skip, with its reason. The skipped set of a
+# run must equal this list exactly (ci/check_test_inventory.py): a new skip
+# fails CI, and so does a listed test that ran. All current entries need node,
+# which is not on the PATH inside the offline gate (scripts/titan_offline.sh).
+tests.test_invariants::test_a_cards_markdown_survives_the_render  # node not installed
+tests.test_invariants::test_every_shipped_javascript_file_parses  # node not installed
+tests.test_js_python_contract::test_both_languages_agree_on_whether_the_store_is_empty[a day row only-1-0]  # node not installed
+tests.test_js_python_contract::test_both_languages_agree_on_whether_the_store_is_empty[activities but no day row-0-3]  # node not installed
+tests.test_js_python_contract::test_both_languages_agree_on_whether_the_store_is_empty[both-4-2]  # node not installed
+tests.test_js_python_contract::test_both_languages_agree_on_whether_the_store_is_empty[empty-0-0]  # node not installed
+tests.test_js_python_contract::test_every_surface_offers_exactly_the_session_kinds_the_planner_builds  # node not installed
+tests.test_js_python_contract::test_is_hard_agrees_across_a_grid_of_workouts  # node not installed
+tests.test_js_python_contract::test_the_chart_draws_exactly_what_the_decision_sentence_quotes  # node not installed
+tests.test_js_python_contract::test_the_chart_reads_the_weekly_series_and_does_not_recompute_them  # node not installed
+tests.test_js_python_contract::test_the_check_in_kinds_are_the_same_in_both_languages  # node not installed
+tests.test_js_python_contract::test_the_form_and_the_server_agree_on_what_a_route_length_looks_like  # node not installed
+tests.test_js_python_contract::test_the_hard_thresholds_are_the_same_number_in_both_languages[HARD_AEROBIC_TE-3.0]  # node not installed
+tests.test_js_python_contract::test_the_hard_thresholds_are_the_same_number_in_both_languages[HARD_ANAEROBIC_TE-2.0]  # node not installed
+tests.test_js_python_contract::test_the_hard_thresholds_are_the_same_number_in_both_languages[HARD_DURATION_S-4200]  # node not installed
+tests.test_js_python_contract::test_the_hard_thresholds_are_the_same_number_in_both_languages[MONOTONY_HIGH-2.0]  # node not installed
+tests.test_js_python_contract::test_the_hard_thresholds_are_the_same_number_in_both_languages[MONOTONY_MAX-10.0]  # node not installed
+tests.test_js_python_contract::test_the_page_reads_the_servers_sync_time_and_threshold  # node not installed
+tests.test_js_python_contract::test_the_two_duration_formatters_round_the_same_way  # node not installed
+tests.test_js_python_contract::test_the_week_editors_preview_is_the_planners_reading  # node not installed
+tests.test_js_python_contract::test_week_start_agrees_with_the_python_monday  # node not installed

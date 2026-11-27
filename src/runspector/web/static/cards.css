@@ -1,0 +1,168 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   Coach cards + job strip (cards.js). Tokens only — no hard colours. Phone
+   first: everything wraps, nothing scrolls sideways.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.coach-card { background: var(--surface); border: 1px solid var(--line);
+              border-radius: var(--r, 10px); box-shadow: var(--shadow, none);
+              padding: 0; overflow: hidden; margin: 0 0 12px; min-width: 0; }
+.coach-card:last-child { margin-bottom: 0; }
+.card-head { display: grid; gap: 6px; width: 100%; text-align: left;
+             padding: 14px 34px 14px 14px; position: relative;
+             font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+.card-head h3 { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 600;
+                overflow-wrap: anywhere; }
+.card-meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+/* The verdict is a sentence and may wrap — as a single-line pill it was cut
+   off at the right edge. */
+/* The coach's conclusion - what to do - whole, as a block under the headline:
+   as a small pill it read like a tag and was cut after two lines. */
+.card-verdict { display: block; font-size: 14px; font-weight: 500; line-height: 1.45;
+                padding: 8px 10px; border-left: 3px solid var(--accent); border-radius: 6px;
+                color: var(--text); background: var(--accent-tint); }
+.chev { position: absolute; right: 14px; top: 14px; color: var(--muted); font-size: 13px; }
+.card-body { padding: 12px 14px 14px; display: grid; gap: 10px;
+             border-top: 1px solid var(--line); }
+.card-body p { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.card-more summary { cursor: pointer; font-size: 12px; font-weight: 600;
+                     color: var(--accent); list-style: none; }
+.card-more summary::-webkit-details-marker { display: none; }
+.card-more summary::before { content: "▸ "; }
+.card-more[open] > summary::before { content: "▾ "; }
+.card-more p { margin-top: 8px; }
+/* Full text: keep line breaks, no Markdown. */
+.card-text { white-space: pre-wrap; font-size: 14px; line-height: 1.5;
+             overflow-wrap: anywhere; }
+.card-delta { font-size: 13px; line-height: 1.45; border-left: 2px solid var(--accent);
+              padding-left: 8px; overflow-wrap: anywhere; }
+.card-metaline { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+/* The proposed session: fixed-width so the step columns line up; the button
+   row below it is the one write action on the page. */
+.card-proposal { display: grid; gap: 8px; border-left: 2px solid var(--accent); padding-left: 10px; }
+.proposal-steps { margin: 0; font-family: "Cascadia Code", "Roboto Mono", ui-monospace, Consolas, monospace;
+                  font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-warn { color: var(--warn); }
+.plan-form { align-items: center; }
+.plan-form input { width: 5.5em; }
+
+/* Feedback + follow-up: one row that wraps cleanly at 390 px. */
+.card-fb, .card-followup { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+                           min-width: 0; }
+.fb-btn { font: inherit; font-size: 16px; line-height: 1; padding: 5px 9px;
+          border-radius: 999px; border: 1px solid transparent; background: none;
+          color: inherit; cursor: pointer; opacity: .55; }
+.fb-btn.active { opacity: 1; border-color: var(--accent); background: var(--accent-tint); }
+.fb-text, .fu-text { flex: 1 1 140px; min-width: 0; font: inherit; font-size: 13px;
+                     padding: 7px 10px; border-radius: var(--r-sm, 6px);
+                     border: 1px solid var(--line); background: var(--surface2);
+                     color: var(--text); }
+.fb-send, .fu-send { font: inherit; font-size: 12px; font-weight: 600; color: var(--accent);
+                     background: none; border: 1px solid var(--line);
+                     border-radius: var(--r-sm, 6px); padding: 6px 10px; cursor: pointer; }
+.fb-send:disabled, .fu-send:disabled, .fb-text:disabled, .fu-text:disabled { opacity: .5; }
+.fb-saved, .card-followup-pending { flex-basis: 100%; }
+.card-followup-pending { color: var(--accent); }
+
+/* Answers: indented below the parent card, with an accent edge. */
+.card-children { display: grid; gap: 8px; margin: 0 12px 12px 14px; padding-left: 10px;
+                 border-left: 2px solid var(--accent-tint); }
+.card-child { margin: 0; box-shadow: none; }
+.card-child .card-head { padding: 10px 30px 10px 12px; }
+.card-child .card-head h3 { font-size: 14px; }
+.card-child .card-body { padding: 10px 12px 12px; }
+
+/* Filter pills by kind */
+.card-filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.card-pill { font: inherit; font-size: 12px; font-weight: 600; padding: 5px 11px;
+             border-radius: 999px; border: 1px solid var(--line);
+             background: var(--surface); color: var(--muted); cursor: pointer; }
+.card-pill.active { color: var(--accent); border-color: var(--accent);
+                    background: var(--accent-tint); }
+
+/* Job strip */
+.job-strip { margin-bottom: 12px; }
+.job-strip .job-line { display: grid; gap: 4px; padding: 8px 0;
+                       border-bottom: 1px solid var(--line); font-size: 13px; min-width: 0; }
+.job-strip .job-line:last-child { border-bottom: 0; padding-bottom: 0; }
+.job-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.job-row-head .pill { flex: none; }
+.job-title { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+             white-space: nowrap; }
+.job-when { white-space: nowrap; }
+.job-reason { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.job-reason-error { color: var(--down); }
+.job-strip .job-log-btn { font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+                          border: 1px solid var(--line); color: var(--muted);
+                          background: none; border-radius: 999px; padding: 3px 10px; }
+.job-strip .job-log-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.job-log { margin: 4px 0 0; padding: 8px 10px; max-height: 220px; overflow: auto;
+           font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+           background: var(--surface2); border-radius: var(--r-sm, 6px); color: var(--muted); }
+.job-strip .job-cancel { font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+                         border: 1px solid var(--down); color: var(--down);
+                         background: var(--down-tint); border-radius: 999px;
+                         padding: 3px 10px; margin: 0; min-height: 0; }
+.job-strip .job-cancel.armed { background: var(--warn-tint); color: var(--warn);
+                               border-color: var(--warn); }
+.job-strip .job-cancel:disabled { opacity: .5; cursor: default; }
+.job-strip .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+                       background: currentColor; animation: cardPulse 1.6s ease-in-out infinite; }
+@keyframes cardPulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+
+/* Today tab: the coach line below the verdict. */
+.today-card { margin-top: 12px; padding: 10px 12px; border-radius: var(--r-sm, 6px);
+              background: var(--accent-tint); display: grid; gap: 4px;
+              font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.today-card .k { font-size: 11px; color: var(--muted); }
+.today-card b { font-weight: 600; }
+.today-card a { color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: none; }
+
+/* The delete button sits with the card tools but reads as the destructive one:
+   pushed to the far end, quiet until hovered. `armOrFire` turns the first tap
+   into "Sure?" — a card cannot be brought back, and deleting the newest of a
+   kind also drops the memory the next run of that kind builds on. */
+.fb-del { margin-left: auto; background: none; border: 1px solid var(--line);
+          color: var(--muted); border-radius: var(--r-s, 6px); padding: 3px 9px;
+          font-size: 12px; cursor: pointer; }
+.fb-del:hover, .fb-del:focus-visible { color: var(--warn); border-color: var(--warn); }
+
+/* Where a point comes from: a quiet badge in front of it; amber, with the
+   reason under the point, when it says "your data" and the record disagrees. */
+.src { display: inline-block; font-size: 10.5px; font-weight: 600; line-height: 1.5;
+       padding: 0 7px; border-radius: 999px; vertical-align: 1px; white-space: nowrap;
+       color: var(--muted); background: var(--surface2); border: 1px solid var(--line); }
+.src-measured { color: var(--accent); background: var(--accent-tint); border-color: transparent; }
+.src-warn { color: var(--warn); background: var(--warn-tint); border-color: transparent; }
+.src-why { display: block; margin-top: 2px; font-size: 12px; color: var(--warn); }
+
+/* How this card was made: what the coach looked at, in order. */
+.ev { display: grid; gap: 8px; margin-top: 8px; }
+.ev .note, .ev p { margin: 0; }
+.ev-check { font-size: 13px; line-height: 1.45; padding: 8px 10px; border-radius: var(--r-sm, 6px);
+            overflow-wrap: anywhere; }
+.ev-ok { background: var(--ok-tint); }
+.ev-warn { background: var(--warn-tint); }
+.ev-calls { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.ev-call { font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.ev-failed .ev-label { color: var(--warn); }
+.ev-label { font-weight: 600; }
+.ev-tool { display: block; font-size: 11px; color: var(--muted); }
+.ev-result summary { font-weight: 500; }
+.ev-pre { margin: 6px 0 0; max-height: 240px; overflow: auto; font-size: 11.5px; line-height: 1.4;
+          white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface2);
+          border-radius: var(--r-sm, 6px); padding: 8px; }
+.ev-given { margin-top: 8px; }
+/* A conversation on a card (roadmap 25): the athlete's question above an
+   answer, the next steps, what was kept, and the question field under it all. */
+.card-question { display: block; font-size: 13px; font-weight: 600; color: var(--text);
+                 margin-bottom: 2px; }
+.card-next { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.card-next-k, .card-told-k { font-size: 11px; font-weight: 600; color: var(--muted);
+                             text-transform: uppercase; letter-spacing: .05em; }
+.card-next-one { display: inline-flex; align-items: center; gap: 6px; }
+.card-told { display: grid; gap: 4px; font-size: 13px; }
+.card-told-one.told-gone { color: var(--muted); text-decoration: line-through; }
+.card-thread-ask { margin: 0 14px 14px; }
+.card-told-wrap { padding: 0 14px 10px; }
+.told-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
+.told-text { font-size: 14px; }

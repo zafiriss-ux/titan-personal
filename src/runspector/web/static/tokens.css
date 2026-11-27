@@ -1,0 +1,581 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   runspector — design tokens and base components.
+
+   Two separate colour systems; this is the most important rule here:
+   · SEMANTICS (--ok/--warn/--down/--neutral) belong to STATE. They say
+     "fine / attention / broken" and are never used for decoration or series.
+   · ACCENT (--accent) belongs to INTERACTION (tabs, links, focus).
+   Light steps are values of their own (WCAG AA measured against the light
+   surface), not a naive inversion. Themes redefine tokens ONLY, never
+   components.
+
+   Three theme states: without `data-theme` the page follows the system
+   (prefers-color-scheme); `data-theme="light"|"dark"` forces one (theme.js).
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  color-scheme: dark;
+  /* Height of the sticky header. Not a theme value - a layout constant the
+     desktop tab bar sticks below (see the >=900px block). */
+  --header-h: 53px;
+  --bg: #12151c; --surface: #1a1e27; --surface2: #20242f; --line: #2a3040;
+  --text: #e8eaf0; --muted: #8b92a5;
+  --ok: #4ade80; --warn: #f5a623; --down: #f87171; --neutral: #8a90a0;
+  /* Green/teal — measured against both grounds. */
+  --accent: #64d2a3;
+  --ok-tint: rgba(74,222,128,.10); --warn-tint: rgba(245,166,35,.10);
+  --down-tint: rgba(248,113,113,.12); --neutral-tint: rgba(138,144,160,.10);
+  --accent-tint: rgba(100,210,163,.14);
+  --shadow: 0 1px 3px rgba(0,0,0,.4);
+  --r: 10px; --r-sm: 6px;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f4f5f8; --surface: #ffffff; --surface2: #eceef3; --line: #dcdfe6;
+    --text: #1c1f26; --muted: #5b6170;
+    --ok: #1a7f4b; --warn: #9a6200; --down: #c03434; --neutral: #666c7a;
+    --accent: #12795a;
+    --ok-tint: rgba(26,127,75,.09); --warn-tint: rgba(154,98,0,.09);
+    --down-tint: rgba(192,52,52,.09); --neutral-tint: rgba(102,108,122,.08);
+    --accent-tint: rgba(18,121,90,.10);
+    --shadow: 0 1px 3px rgba(20,25,40,.10);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #12151c; --surface: #1a1e27; --surface2: #20242f; --line: #2a3040;
+  --text: #e8eaf0; --muted: #8b92a5;
+  --ok: #4ade80; --warn: #f5a623; --down: #f87171; --neutral: #8a90a0;
+  --accent: #64d2a3;
+  --ok-tint: rgba(74,222,128,.10); --warn-tint: rgba(245,166,35,.10);
+  --down-tint: rgba(248,113,113,.12); --neutral-tint: rgba(138,144,160,.10);
+  --accent-tint: rgba(100,210,163,.14);
+  --shadow: 0 1px 3px rgba(0,0,0,.4);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f8; --surface: #ffffff; --surface2: #eceef3; --line: #dcdfe6;
+  --text: #1c1f26; --muted: #5b6170;
+  --ok: #1a7f4b; --warn: #9a6200; --down: #c03434; --neutral: #666c7a;
+  --accent: #12795a;
+  --ok-tint: rgba(26,127,75,.09); --warn-tint: rgba(154,98,0,.09);
+  --down-tint: rgba(192,52,52,.09); --neutral-tint: rgba(102,108,122,.08);
+  --accent-tint: rgba(18,121,90,.10);
+  --shadow: 0 1px 3px rgba(20,25,40,.10);
+}
+
+/* ── Intensity is NOT a system state ───────────────────────────────────────
+   Putting "easy" in warning amber would be a category error: the traffic
+   light --ok/--warn/--down describes whether something is BROKEN. A training
+   recommendation is never broken — it is vigorous, calm or pausing. A scale
+   of its own, so that "easy today" does not look like a malfunction. */
+:root {
+  --go: #4ade80; --easy: #7cc0f5; --rest: #e0a3a3;
+}
+@media (prefers-color-scheme: light) {
+  :root { --go: #1a7f4b; --easy: #2f6ea8; --rest: #96524f; }
+}
+:root[data-theme="dark"] {
+  --go: #4ade80; --easy: #7cc0f5; --rest: #e0a3a3;
+}
+:root[data-theme="light"] {
+  --go: #1a7f4b; --easy: #2f6ea8; --rest: #96524f;
+}
+.i-go { color: var(--go); } .i-easy { color: var(--easy); } .i-rest { color: var(--rest); }
+
+/* ── Intensity bands (easy / moderate / hard) ──────────────────────────────
+   Measured, not judged by eye — and the measurement is in the repo:
+   `tests/test_palette.py` simulates deuteranopia (Viénot/Brettel) and computes
+   ΔE76 between adjacent bands, so these numbers go red when a colour moves.
+
+   An earlier FIVE-zone scale failed: Z3 yellow ↔ Z4 orange came out at ΔE 8.8
+   under deuteranopia — indistinguishable in the bar, which is exactly where
+   the question "how much grey middle?" is read off. Five categories cannot be
+   made high-contrast AND separable on a light ground at the same time; the
+   answer was to cut series: three bands in the bar, the five zone times as
+   numbers beside it. Both grounds pass comfortably — worst adjacent pair
+   ΔE 36.2 (dark) and 32.4 (light) under deuteranopia. */
+:root { --band-easy: #5aa9e6; --band-moderate: #d9a441; --band-hard: #c2504f; }
+@media (prefers-color-scheme: light) {
+  :root { --band-easy: #2f7fc4; --band-moderate: #9a7a0f; --band-hard: #96222c; }
+}
+:root[data-theme="dark"]  { --band-easy: #5aa9e6; --band-moderate: #d9a441; --band-hard: #c2504f; }
+:root[data-theme="light"] { --band-easy: #2f7fc4; --band-moderate: #9a7a0f; --band-hard: #96222c; }
+
+/* Sleep phases are shares of ONE night → a sequential ramp of one hue with
+   monotonically falling lightness. Four unrelated blue/violet tones put REM
+   and light sleep at the same colour; the ramp keeps every adjacent pair
+   above the ΔE floor this project uses (15), in normal vision and under deuteranopia
+   (`tests/test_palette.py` measures it). "Awake" is not a sleep phase and
+   therefore stands next to them in neutral. */
+:root { --sl-deep: #1f4e8c; --sl-light: #3f7fc4; --sl-rem: #7fb4e8; --sl-awake: #6c7280; }
+@media (prefers-color-scheme: light) {
+  :root { --sl-deep: #17457c; --sl-light: #2f7fc4; --sl-rem: #79add9; --sl-awake: #8a919c; }
+}
+:root[data-theme="dark"]  { --sl-deep: #1f4e8c; --sl-light: #3f7fc4; --sl-rem: #7fb4e8; --sl-awake: #6c7280; }
+:root[data-theme="light"] { --sl-deep: #17457c; --sl-light: #2f7fc4; --sl-rem: #79add9; --sl-awake: #8a919c; }
+
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  padding-bottom: calc(64px + env(safe-area-inset-bottom));
+}
+button { font: inherit; color: inherit; background: none; border: none; padding: 0;
+         cursor: pointer; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.mono { font-family: "Cascadia Code", "Roboto Mono", ui-monospace, Consolas, monospace;
+        font-variant-numeric: tabular-nums; }
+/* Numbers that stand below each other MUST be equally wide — otherwise the
+   column dances on every poll. */
+.num { font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important;
+                                              animation: none !important; } }
+
+/* ── Status (semantics) ───────────────────────────────────────────────── */
+.s-ok { color: var(--ok); } .s-warn { color: var(--warn); }
+.s-down { color: var(--down); } .s-stale, .s-unknown, .s-neutral { color: var(--neutral); }
+.pill-ok { background: var(--ok-tint); color: var(--ok); }
+.pill-warn { background: var(--warn-tint); color: var(--warn); }
+.pill-down { background: var(--down-tint); color: var(--down); }
+.pill-stale, .pill-unknown, .pill-neutral { background: var(--neutral-tint); color: var(--neutral); }
+.pill-accent { background: var(--accent-tint); color: var(--accent); }
+.pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px;
+        font-size: 12px; font-weight: 600; padding: 3px 10px; }
+
+/* ── Header ───────────────────────────────────────────────────────────── */
+header.app {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; gap: 10px;
+  box-sizing: border-box;
+  padding: 10px 14px; background: var(--bg); border-bottom: 1px solid var(--line);
+}
+.wordmark { font-size: 15px; font-weight: 600; letter-spacing: .02em;
+            white-space: nowrap; }
+/* Unobtrusive on purpose: it says "these numbers are not yours", nothing more. */
+.demo-badge { font-size: 11px; font-weight: 600; letter-spacing: .04em;
+              text-transform: uppercase; padding: 2px 8px; border-radius: 999px;
+              background: var(--neutral-tint); color: var(--neutral); white-space: nowrap; }
+.head-right { margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
+              font-size: 12px; color: var(--muted); }
+/* The coach at work: a ring at the top right while a job runs, a tap goes
+   to the job (live use: "Ask" started a job and nothing on the page said so). */
+.jobs-busy { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+             border: 1px solid var(--accent); border-radius: 999px; background: var(--accent-tint);
+             color: var(--accent); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+             white-space: nowrap; }
+.jobs-busy[hidden] { display: none; }
+.busy-ring { width: 11px; height: 11px; border: 2px solid currentColor; border-right-color: transparent;
+             border-radius: 50%; animation: spin .9s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .busy-ring { animation: none; } }
+@media (max-width: 430px) { .busy-word { display: none; } }
+/* Theme button (theme.js): sits before the status display, with its word from
+   430 px up, below that only the symbol — the header is full on a phone. */
+.theme-toggle { display: inline-flex; align-items: center; gap: 5px; margin-left: auto;
+                padding: 4px 8px; border: 1px solid var(--line); border-radius: 999px;
+                background: var(--surface2); color: var(--muted); font: inherit;
+                font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.theme-toggle + .head-right { margin-left: 0; }
+.theme-toggle svg { width: 14px; height: 14px; fill: none; stroke: currentColor;
+                    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.theme-toggle:hover { color: var(--text); }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 430px) { .theme-toggle span { display: none; } .theme-toggle { padding: 5px; } }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+
+/* ── Surfaces ─────────────────────────────────────────────────────────── */
+main.app { max-width: 480px; margin: 0 auto; padding: 14px 12px 24px;
+           display: grid; gap: 18px; }
+.card { background: var(--surface); border: 1px solid var(--line);
+        border-radius: var(--r); padding: 14px; box-shadow: var(--shadow); }
+.subhead { font-size: 12px; font-weight: 600; letter-spacing: .06em;
+           text-transform: uppercase; color: var(--muted); margin: 0 0 10px 2px; }
+.note { font-size: 12px; color: var(--muted); }
+.empty-note { font-size: 13px; color: var(--muted); padding: 10px 2px; }
+/* The You tab: one fact per row - what, the value, why. */
+/* ── Form fields ──────────────────────────────────────────────────────────
+   One look for every field: the card's own surface, a hairline border, and on
+   focus a quiet accent ring - not the browser's white box under the global
+   2 px focus outline, which read as a different element on a dark card. */
+.field {
+  font: inherit; font-size: 14px; line-height: 1.35; color: var(--text);
+  background: var(--surface2); border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: 9px 12px; min-height: 38px; min-width: 0;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.field::placeholder { color: var(--muted); opacity: .75; }
+.field:hover:not(:focus):not(:disabled) { border-color: color-mix(in srgb, var(--line) 60%, var(--muted)); }
+.field:focus, .field:focus-visible,
+.fb-text:focus-visible, .fu-text:focus-visible {
+  outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint);
+}
+.field:disabled { opacity: .5; }
+textarea.field { display: block; width: 100%; resize: vertical; min-height: 84px; }
+select.field {
+  appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+                    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 52%, calc(100% - 11px) 52%;
+  background-size: 5px 5px; background-repeat: no-repeat;
+}
+.btn-row.ask-form { flex-wrap: nowrap; align-items: stretch; }
+.ask-form .field { flex: 1; }
+.form-error { color: var(--down); font-size: 13px; margin-top: 10px; }
+.btn-row.ask-form + .note, .plan-form + .note { margin-top: 6px; }
+.form-actions { margin-top: 12px; }
+.btn-quiet { background: transparent; }
+.linkish { background: none; border: 0; padding: 2px 0; color: var(--accent); font-size: 12px;
+           font-weight: 600; cursor: pointer; }
+.linkish:hover { text-decoration: underline; }
+
+/* ── Garmin sign-in dialog ─────────────────────────────────────────────── */
+.signin { width: min(420px, calc(100vw - 32px)); padding: 18px 20px 20px; color: var(--text);
+          background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
+.signin::backdrop { background: rgb(0 0 0 / .55); }
+.signin-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.signin-title { font-size: 17px; margin: 0; }
+.signin-notice { margin: 12px 0 4px; padding-left: 18px; display: grid; gap: 5px;
+                 font-size: 12px; color: var(--muted); line-height: 1.45; }
+.signin-form > .note { margin: 10px 0 0; }
+.signin fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 12px;
+                   margin-top: 14px; }
+.signin-label { display: grid; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.signin .form-error:empty { display: none; }
+.signin .form-error { margin-top: 0; }
+.signin .form-actions { margin-top: 2px; justify-content: flex-end; }
+.btn-inline { padding: 5px 11px; margin: 2px 4px 2px 0; }
+
+/* ── You tab ─────────────────────────────────────────────────────────────── */
+.you { display: grid; gap: 18px; }
+.you-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.you-head .subhead { margin-bottom: 0; }
+.you-head .btn { padding: 6px 12px; }
+.you-week > .note:first-of-type, .you-week.editing > .note { margin-top: 8px; }
+.week-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin: 14px 0 6px; }
+.day-tile { display: grid; justify-items: center; gap: 3px; padding: 9px 2px 8px;
+            border-radius: var(--r-sm); background: var(--surface2); border: 1px solid transparent; }
+.day-name { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.day-role { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.day-extra { font-size: 10px; color: var(--muted); }
+.day-run { background: var(--accent-tint); }
+.day-run .day-role { color: var(--accent); }
+/* No outline: the green ring means "today" on the Today tab. */
+.day-long { background: var(--accent-tint); }
+.day-long .day-role { color: var(--accent); }
+.day-sport { background: var(--neutral-tint); }
+.day-sport .day-role { color: var(--text); }
+.day-off { background: var(--down-tint); }
+.day-off .day-role { color: var(--down); }
+.week-rows { display: grid; margin-top: 6px; }
+.week-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; row-gap: 2px;
+            padding: 11px 0; border-top: 1px solid var(--line); align-items: center; }
+.week-row:first-child { border-top: 0; }
+.week-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.week-v { font-size: 15px; font-weight: 600; grid-column: 1; }
+.week-row .src { grid-column: 2; grid-row: 1 / span 2; }
+.week-ev { grid-column: 1 / -1; }
+.src { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+       background: var(--neutral-tint); color: var(--muted); }
+.src-you { background: var(--accent-tint); color: var(--accent); }
+.edit-row { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--line); }
+.edit-row:first-of-type { margin-top: 6px; }
+.edit-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.chip-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.seg { display: flex; flex-wrap: wrap; gap: 6px; }
+.seg .chip { min-width: 42px; }
+.chip { font: inherit; font-size: 13px; font-weight: 600; padding: 8px 0; border-radius: var(--r-sm);
+        border: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer;
+        transition: background-color .15s ease, border-color .15s ease, color .15s ease; }
+.chip:hover:not(:disabled) { border-color: color-mix(in srgb, var(--line) 40%, var(--accent)); }
+.chip[aria-pressed="true"] { background: var(--accent-tint); border-color: var(--accent); color: var(--accent); }
+.chip:disabled { opacity: .3; cursor: not-allowed; }
+.chip:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-tint); border-color: var(--accent); }
+.you-note .field { margin-top: 2px; }
+.note-foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 8px; }
+.note-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+         gap: 10px; margin-top: 12px; }
+.fact { display: grid; gap: 4px; align-content: start; padding: 12px; border-radius: var(--r-sm);
+        background: var(--surface2); }
+.fact-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.fact-v { font-size: 15px; font-weight: 600; }
+.fact-change { color: var(--text); }
+/* "Too little data" is a statement, not an error — it gets a shape of its own
+   so that it does not look like a malfunction. */
+.thin-data { font-size: 12px; color: var(--muted); border-left: 2px solid var(--line);
+             padding-left: 8px; margin-top: 8px; }
+
+/* ── Bottom navigation ────────────────────────────────────────────────── */
+nav.tabbar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+  display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+  background: var(--surface); border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+nav.tabbar button {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 9px 4px 7px; font-size: 11px; color: var(--muted);
+}
+/* aria-current, not aria-selected: an app navigation is not a tab list in the
+   ARIA sense (that would need role="tab", and we do not promise that). */
+nav.tabbar button[aria-current="page"] { color: var(--accent); }
+nav.tabbar svg { width: 22px; height: 22px; fill: none; stroke: currentColor;
+                 stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ── Desktop ──────────────────────────────────────────────────────────────
+   Inside the original app this was one tab of six, opened on a phone. Standalone,
+   `runspector serve` opens the DESKTOP browser first - and a 480 px column with
+   a bottom tab bar stretched across 1280 px is a phone in a big window. Above
+   900 px the tab bar moves under the header as a row and sticks there, the
+   column widens, and the body no longer reserves room at the bottom. The
+   card layout itself is unchanged: one column, so nothing in app.js has to
+   know the width. */
+@media (min-width: 900px) {
+  body { display: flex; flex-direction: column; min-height: 100vh;
+         padding-bottom: 32px; }
+  /* The header STAYS sticky. Making it static put the ↻ button - the one
+     control the first-run guide points at, and the only reload handle on a
+     desktop, where pull-to-refresh is touch-only - out of reach after the
+     first scroll. `top: 0` for the header, the tab bar sticks below it. */
+  /* A FIXED height only here, where the sticky tab bar below needs to know
+     it. In the base rule it applied at every width, so browser zoom or a
+     larger default font would have clipped the header on a phone too — for a
+     desktop reason that does not exist there. */
+  header.app { order: 0; height: var(--header-h); }
+  nav.tabbar { order: 1; position: sticky; top: var(--header-h); bottom: auto;
+               grid-auto-columns: max-content; justify-content: center; gap: 8px;
+               border-top: none; border-bottom: 1px solid var(--line);
+               padding: 0 14px; }
+  nav.tabbar button { flex-direction: row; gap: 8px; padding: 11px 16px; font-size: 13px;
+                      border-bottom: 2px solid transparent; }
+  nav.tabbar button[aria-current="page"] { border-bottom-color: var(--accent); }
+  nav.tabbar svg { width: 18px; height: 18px; }
+  #pull { order: 2; }
+  main.app { order: 3; max-width: 720px; width: 100%; padding: 22px 16px 32px; }
+}
+
+/* First-run guide on the verdict card (the state before `runspector login`). */
+ol.first-run { margin: 10px 0 8px; padding-left: 22px; display: grid; gap: 6px; }
+ol.first-run code { font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+                    background: var(--bg); border: 1px solid var(--line);
+                    border-radius: 4px; padding: 1px 5px; }
+
+/* ── Progress strip ───────────────────────────────────────────────────────
+   Visible WHILE a refresh is running and afterwards with its result. Sits
+   directly below the header, full width — the spinning arrow in the header
+   is too small to make a 30–120 s sync recognisable. */
+#progress {
+  display: none; align-items: center; gap: 8px;
+  padding: 7px 14px; font-size: 13px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  position: relative; overflow: hidden;
+}
+#progress.active, #progress.done, #progress.error { display: flex; }
+/* While something runs, the strip itself says so: a grey dot on the page's own
+   background went unnoticed twice on a first sync, with nothing else on the
+   page yet. The accent tint, a breathing ring and a light running along the
+   bottom edge - calm, but not missable. */
+#progress.active {
+  color: var(--text);
+  background: var(--accent-tint);
+  border-bottom-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+#progress.done   { color: var(--ok); }
+#progress.error  { color: var(--warn); border-bottom-color: var(--warn); }
+#progress-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto;
+  background: currentColor;
+}
+#progress.active #progress-dot {
+  background: var(--accent);
+  animation: progressBreathe 1.6s ease-out infinite;
+}
+#progress.active::after {
+  content: ""; position: absolute; left: 0; bottom: 0;
+  width: 35%; height: 3px;
+  background: linear-gradient(90deg, transparent, var(--accent) 50%, transparent);
+  animation: progressSweep 1.8s ease-in-out infinite;
+}
+#progress-text { flex: 1 1 auto; }
+#progress-time { opacity: .65; font-size: 12px; flex: 0 0 auto; }
+@keyframes progressBreathe {
+  0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  70%  { box-shadow: 0 0 0 7px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+/* 35 % wide, so 286 % of its own width is the whole strip. */
+@keyframes progressSweep {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(286%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* No movement - the tint and the accent edge still mark it as running. */
+  #progress.active #progress-dot { animation: none; }
+  #progress.active::after { animation: none; width: 100%; opacity: .5;
+                            background: var(--accent); transform: none; }
+}
+
+/* ── Toast ────────────────────────────────────────────────────────────── */
+#toast {
+  position: fixed; left: 50%; transform: translate(-50%, 20px);
+  bottom: calc(72px + env(safe-area-inset-bottom)); z-index: 60;
+  max-width: min(440px, calc(100vw - 24px));
+  display: flex; align-items: center; gap: 12px;
+  background: var(--surface2); border: 1px solid var(--line);
+  border-radius: var(--r); padding: 10px 14px; box-shadow: var(--shadow);
+  font-size: 13px; opacity: 0; pointer-events: none; transition: .18s ease;
+}
+#toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+#toast.warn { border-color: var(--warn); }
+#toast button { color: var(--accent); font-weight: 600; font-size: 13px; }
+
+/* ── Login ────────────────────────────────────────────────────────────── */
+#login-overlay {
+  position: fixed; inset: 0; z-index: 90; display: none;
+  align-items: center; justify-content: center; background: var(--bg); padding: 24px;
+}
+#login-overlay.show { display: flex; }
+#login-overlay form { width: min(340px, 100%); display: grid; gap: 12px; }
+#login-overlay h1 { font-size: 17px; margin: 0 0 4px; }
+#login-overlay input {
+  font: inherit; padding: 12px 14px; border-radius: var(--r);
+  border: 1px solid var(--line); background: var(--surface); color: var(--text);
+}
+#login-overlay button {
+  padding: 12px; border-radius: var(--r); background: var(--accent);
+  color: var(--bg); font-weight: 600;
+}
+#login-err { color: var(--down); font-size: 13px; min-height: 18px; }
+
+/* ── Skeleton (loading state) ─────────────────────────────────────────────
+   An empty white page is no answer to "still loading". The skeleton shows the
+   future shape so that nothing jumps when the data arrives. */
+.skel { background: var(--surface2); border-radius: var(--r-sm);
+        animation: skelpulse 1.4s ease-in-out infinite; }
+@keyframes skelpulse { 0%,100% { opacity: 1 } 50% { opacity: .55 } }
+.skel-line { height: 12px; margin: 8px 0; }
+.skel-title { height: 26px; width: 55%; margin-bottom: 12px; }
+
+/* ── Metric cells ─────────────────────────────────────────────────────── */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1px;
+         background: var(--line); border: 1px solid var(--line);
+         border-radius: var(--r); overflow: hidden; }
+.cell { background: var(--surface); padding: 10px 12px; display: grid; gap: 2px; }
+.cell .k { font-size: 11px; color: var(--muted); text-transform: uppercase;
+           letter-spacing: .05em; }
+.cell .v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cell .x { font-size: 11px; color: var(--muted); }
+/* The trend inherits the colour of the metric — conspicuous when the number is
+   conspicuous, calm when it is not. */
+.sparkwrap { display: block; margin-top: 4px; color: var(--muted); }
+.sparkwrap.s-warn { color: var(--warn); } .sparkwrap.s-down { color: var(--down); }
+.sparkwrap.s-ok { color: var(--ok); }
+
+/* ── Reloading (header + pull from the top) ───────────────────────────── */
+#refresh { display: inline-flex; align-items: center; gap: 7px; }
+/* "2 min ago" is a label, not a paragraph — it must not wrap. */
+#fresh { white-space: nowrap; }
+#refresh .reload { width: 14px; height: 14px; fill: none; stroke: currentColor;
+                   stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+                   opacity: .6; }
+#refresh.loading .reload { animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#pull { height: 0; overflow: hidden; display: flex; align-items: center;
+        justify-content: center; font-size: 12px; color: var(--muted);
+        transition: height .12s ease; }
+.stale-banner { display: flex; gap: 8px; align-items: center; font-size: 13px;
+                padding: 9px 12px; border-radius: var(--r);
+                background: var(--warn-tint); color: var(--warn); }
+/* Same banner, but it may carry several lines (a sync log tail), so it stacks
+   instead of centring one line. */
+.stale-banner.block { display: grid; gap: 4px; align-items: start; }
+.stale-banner .why { font-size: 12px; opacity: .85; white-space: pre-wrap;
+                     font-family: var(--mono, ui-monospace, monospace); }
+#health:empty { display: none; }
+#health { display: grid; gap: 8px; }
+
+
+/* ── Views (tabs) ─────────────────────────────────────────────────────── */
+.view { display: none; }
+.view.active { display: grid; gap: 18px; }
+
+/* Big number on the left, its classification on the right — on narrow
+   displays the classification wraps BELOW the number instead of breaking the
+   number itself ("7 h 34 / min"). */
+.verdict-head { display: flex; align-items: baseline; gap: 6px 12px; flex-wrap: wrap; }
+.verdict-word, .big {
+  font-size: 40px; font-weight: 700; letter-spacing: -.02em; line-height: 1;
+  white-space: nowrap;
+}
+.big { font-size: 26px; font-variant-numeric: tabular-nums; }
+.verdict-sub { font-size: 13px; color: var(--muted); flex: 1 1 140px; }
+
+/* ── Sparkline ────────────────────────────────────────────────────────── */
+.spark { display: block; width: 100%; height: 22px; overflow: visible; }
+.spark path { fill: none; stroke: currentColor; stroke-width: 1.6;
+              stroke-linejoin: round; stroke-linecap: round; opacity: .7; }
+.spark .spark-end { stroke-width: 3; opacity: 1; }
+
+/* ── Buttons ──────────────────────────────────────────────────────────── */
+.btn {
+  padding: 9px 14px; border-radius: var(--r-sm); border: 1px solid var(--line);
+  background: var(--surface2); font-size: 13px; font-weight: 600;
+}
+.btn-primary { background: var(--accent-tint); border-color: transparent; color: var(--accent); }
+.btn.armed { background: var(--warn-tint); border-color: var(--warn); color: var(--warn); }
+.btn[disabled] { opacity: .5; cursor: default; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* ── setup checklist (Today tab, until Garmin, Claude and the first sync are done) ── */
+.setup-card { margin: 4px 0 14px; padding: 12px 14px; border: 1px solid var(--line);
+              border-radius: var(--r); background: var(--surface2); }
+.setup-title { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+               margin-bottom: 6px; }
+.setup-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.setup-steps li { display: grid; grid-template-columns: 18px 1fr; gap: 8px; line-height: 1.45; }
+.setup-steps .setup-mark { font-weight: 700; color: var(--muted); }
+.setup-steps li.done .setup-mark { color: var(--ok); }
+.setup-steps li.running .setup-mark { color: var(--accent); }
+.setup-steps li.todo b { color: var(--text); }
+.setup-steps code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+                    padding: 1px 5px; border-radius: 4px; background: var(--surface); }
+
+/* You tab: what the AI reads and what is kept. */
+.rec-kept { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px;
+            line-height: 1.45; overflow-wrap: anywhere; }
+.rec-sub { margin-top: 12px; }
+.rec-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.rec-row { display: flex; gap: 10px; font-size: 13px; line-height: 1.4; min-width: 0; }
+.rec-when { flex: 0 0 auto; min-width: 5.5em; color: var(--muted); font-size: 12px; }
+.rec-what { min-width: 0; overflow-wrap: anywhere; }
+.rec-failed .rec-what { color: var(--warn); }
+
+/* ⓘ: a word the page explains (`GLOSSARY` in logic.js), opened under it. It
+   sits inside small upper-case labels, so it resets their lettering. */
+.info { margin-left: 4px; padding: 0 2px; border: 0; background: none; color: var(--accent);
+        font: inherit; font-size: 12px; font-weight: 400; line-height: 1; cursor: pointer;
+        text-transform: none; letter-spacing: 0; vertical-align: baseline; }
+.info:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.info-text { display: block; margin-top: 4px; font-size: 12px; font-weight: 400; line-height: 1.45;
+             color: var(--text); text-transform: none; letter-spacing: 0; }
+.info-text[hidden] { display: none; }
+/* What to do today, in one sentence, under the reasons. */
+.today-action { margin-top: 10px; font-size: 14px; line-height: 1.45; }
+/* A fact in plain words, and what the coach reads behind Details. */
+.fact-plain { font-size: 13px; line-height: 1.45; }
+.fact-more summary { cursor: pointer; font-size: 12px; color: var(--accent); list-style: none; }
+.fact-more summary::-webkit-details-marker { display: none; }
+.fact-more summary::before { content: "▸ "; }
+.fact-more[open] > summary::before { content: "▾ "; }
+/* Chart legends as text that wraps; the dashed line drawn as one. */
+.chart-legend .legend-line { width: 14px; height: 0; border-radius: 0; background: none;
+                             border-top: 2px dashed var(--down); vertical-align: 2px; }
+.legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px;
+              margin: 0 3px 0 1px; vertical-align: -1px; }
+.chart-legend .legend-bar { background: var(--accent); opacity: .34; }
+.chart-legend .legend-solid { background: var(--accent); }

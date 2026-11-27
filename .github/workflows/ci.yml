@@ -1,0 +1,197 @@
+name: ci
+
+# R1: fake-only. Standard GitHub-hosted runner, Owner-approved 2026-11-13 for
+# the period the repository is PUBLIC: first pinned to ubuntu-24.04, then moved
+# to the ubuntu-latest label by a later Owner amendment the same day. The label
+# moves, so every run records the environment it actually got (step
+# "Runner environment").
+#
+# Automatic triggers: a pull request opened, synchronized or reopened (any
+# base branch), and a push to main. Nothing else: no pull_request_target, no
+# workflow_run, no schedule, no manual dispatch.
+#
+# Visibility guard: the job is not started while the event says the repository
+# is PRIVATE (a skipped job is NOT a pass - see docs/PROVENANCE.md, CI). A job
+# that was already queued when the repository went private fails at its first
+# step, which asks GitHub anonymously whether the repository is public now.
+# A pull request from a fork FAILS at the first step instead of being skipped.
+# That is a convenience, not a security boundary: a fork's pull_request run
+# uses the fork's own copy of this file and could delete the step. What bounds
+# a fork run is GitHub's approval for outside contributors, the read-only
+# token and the absence of secrets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PY_VERSION: 3.15.2
+  PY_SHA256: 8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de
+
+jobs:
+  offline-tests:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Guard - the repository is public now, and this is not a fork
+        env:
+          HEAD_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+        run: |
+          if [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::pull request from a fork ($HEAD_REPO): R1 CI runs only branches of this repository"; exit 1
+          fi
+          # Anonymous request: 200 only while the repository is public (404 when private).
+          code=$(curl -sS --proto '=https' -o /dev/null -w '%{http_code}' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY") || code=error
+          [ "$code" = "200" ] || { echo "::error::repository is not publicly visible now (HTTP $code)"; exit 1; }
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build tooling (hash-pinned sigstore and uv)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --no-deps --require-hashes \
+            -r ci/tools-requirements.txt
+
+      - name: Fetch CPython ${{ env.PY_VERSION }} source and verify it (SHA-256, Sigstore online)
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://www.python.org/ftp/python/$PY_VERSION/Python-$PY_VERSION.tar.xz"
+          curl -fsSL --proto '=https' -o "Python-$PY_VERSION.tar.xz" "$base"
+          curl -fsSL --proto '=https' -o "Python-$PY_VERSION.tar.xz.sigstore" "$base.sigstore"
+          echo "$PY_SHA256  Python-$PY_VERSION.tar.xz" | sha256sum -c -
+          "$RUNNER_TEMP/tools/bin/sigstore" verify identity \
+            --bundle "Python-$PY_VERSION.tar.xz.sigstore" \
+            --cert-identity hugo@python.org \
+            --cert-oidc-issuer https://github.com/login/oauth \
+            "Python-$PY_VERSION.tar.xz"
+
+      - name: Build CPython (standard GIL build, same configure line as docs/PROVENANCE.md)
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends build-essential pkg-config \
+            libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libffi-dev \
+            liblzma-dev uuid-dev
+          tar -xf "Python-$PY_VERSION.tar.xz"
+          cd "Python-$PY_VERSION"
+          ./configure --prefix="$RUNNER_TEMP/cpython" --with-ensurepip=install > configure.log \
+            || { tail -40 configure.log config.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -80 make.log; exit 1; }
+          make install > install.log 2>&1 || { tail -40 install.log; exit 1; }
+          gcc --version | head -1; ldd --version | head -1
+          sha256sum "$RUNNER_TEMP/cpython/bin/python3.15"
+          echo "TITAN_PYTHON=$RUNNER_TEMP/cpython/bin/python3.15" >> "$GITHUB_ENV"
+
+      - name: Interpreter is CPython 3.15.2 with the GIL
+        run: |
+          "$TITAN_PYTHON" -I -c '
+          import sys, sysconfig
+          assert sys.implementation.name == "cpython", sys.implementation.name
+          assert sys.version_info[:3] == (3, 15, 2), sys.version
+          assert not sysconfig.get_config_var("Py_GIL_DISABLED"), "free-threaded build"
+          assert sys._is_gil_enabled(), "GIL disabled"
+          print(sys.version)
+          '
+
+      # Read-only: what "ubuntu-latest" actually was for this run. Prints no
+      # environment variables other than the two image fields.
+      - name: Runner environment (recorded, read-only)
+        run: |
+          echo "runner image:   ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          . /etc/os-release; echo "distribution:   $PRETTY_NAME ($VERSION_CODENAME)"
+          echo "kernel:         $(uname -r)"
+          echo "architecture:   $(uname -m)"
+          echo "gcc:            $(gcc -dumpfullversion)"
+          echo "glibc:          $(getconf GNU_LIBC_VERSION)"
+          "$TITAN_PYTHON" -I -c '
+          import platform, sys, sysconfig
+          print("cpython:       ", platform.python_version(), sys.implementation.name,
+                "Py_GIL_DISABLED=%s" % sysconfig.get_config_var("Py_GIL_DISABLED"),
+                "GIL enabled=%s" % sys._is_gil_enabled())
+          '
+
+      - name: Install the locked dependencies
+        run: |
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv" \
+            "$RUNNER_TEMP/tools/bin/uv" sync --frozen --python "$TITAN_PYTHON"
+
+      # A new network namespace needs root (unprivileged user namespaces are
+      # restricted on recent Ubuntu runner images). sudo is used ONLY to create it and bring
+      # loopback up: scripts/titan_offline.sh then drops to the runner's own
+      # uid/gid (no groups, no capabilities, root not regainable), clears the
+      # environment, and refuses to run unless an outbound connect fails.
+      # No credential is passed into sudo; GITHUB_TOKEN is never in the job env.
+      # Tests run as the runner uid with the "nogroup" gid: the runner user's
+      # primary group may be docker, and the docker socket is root by another door.
+      - name: Isolation self-test (infrastructure, before any test code)
+        run: |
+          id
+          sudo TITAN_RUN_AS="$(id -u):$(getent group nogroup | cut -d: -f3)" \
+            TITAN_STATE_DIR="$RUNNER_TEMP/probe-state" \
+            scripts/titan_offline.sh "$RUNNER_TEMP/venv/bin/python" -c '
+          import grp, os, socket, subprocess
+          assert os.getuid() == os.geteuid() != 0 and os.getgroups() == [], "still privileged"
+          assert grp.getgrgid(os.getgid()).gr_name == "nogroup", os.getgid()
+          assert open("/proc/self/status").read().count("NoNewPrivs:\t1") == 1, "no_new_privs not set"
+          r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+          assert r.returncode != 0, "sudo still works inside the gate"
+          print("sudo refused:", r.stderr.decode().strip()[:120])
+          for sock in ("/var/run/docker.sock", "/run/docker.sock"):
+              assert not (os.path.exists(sock) and os.access(sock, os.W_OK)), sock
+          for host in ("1.1.1.1", "github.com"):
+              try:
+                  socket.create_connection((host, 443), timeout=3)
+              except OSError as exc:
+                  print(f"{host}: blocked ({exc})")
+              else:
+                  raise SystemExit(f"{host}: reachable - network NOT isolated")
+          leaked = sorted(k for k in os.environ if "TOKEN" in k or k.startswith(("GITHUB_", "ACTIONS_", "RUNNER_")))
+          assert not leaked, leaked
+          print("isolation OK: uid", os.getuid(), "gid", os.getgid(), "no_new_privs 1",
+                "interfaces", [n for _, n in socket.if_nameindex()])
+          '
+
+      - name: Tests, offline (no network but loopback, cleared environment, unprivileged)
+        run: |
+          sudo TITAN_RUN_AS="$(id -u):$(getent group nogroup | cut -d: -f3)" \
+            TITAN_STATE_DIR="$RUNNER_TEMP/titan-state" \
+            scripts/titan_test.sh "$RUNNER_TEMP/venv/bin/python" \
+            -q --junitxml="$RUNNER_TEMP/junit.xml"
+
+      - name: Test counts
+        if: always()
+        run: |
+          "$TITAN_PYTHON" -I -c '
+          import sys, xml.etree.ElementTree as E
+          r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == "testsuite" else r[0]
+          counts = {k: int(s.get(k)) for k in ("tests", "failures", "errors", "skipped")}
+          print(counts)
+          sys.exit(1 if counts["failures"] or counts["errors"] or not counts["tests"] else 0)
+          ' "$RUNNER_TEMP/junit.xml"
+
+      # Fails on any test missing from the reviewed inventory, any skip not in
+      # the reviewed skip list (or an expected skip that ran), and any not-run
+      # entry that ran. New tests pass and are printed (ci/check_test_inventory.py).
+      - name: Test inventory (no unexpected skips, deselections or missing tests)
+        if: always()
+        run: '"$TITAN_PYTHON" -I ci/check_test_inventory.py "$RUNNER_TEMP/junit.xml"'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: junit
+          path: ${{ runner.temp }}/junit.xml
+          retention-days: 3
+          if-no-files-found: warn
