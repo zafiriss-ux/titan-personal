@@ -542,7 +542,11 @@ export function renderProposal(p, opts = {}) {
   // this change took off are not "remaining" - never offered again.
   const cutList = (Array.isArray(p.interrupted_undo) ? p.interrupted_undo : [])
     .filter(x => x && typeof x === "object");
-  const pending = cutList.length
+  // R1-01A R4-FA F1: what may be offered is the server's per-item
+  // projection (`offered_pending`), never the proposal's `status`. A view
+  // without the counts (an older server) renders as before.
+  const counted = p.offered_pending != null || p.pending != null;
+  const pending = p.offered_pending != null
     ? Number(p.offered_pending || 0) : Number(p.pending || 0);
   // An old day Garmin would not take off (nothing happened): another try.
   const retryOff = Number(p.retry_off || 0);
@@ -581,6 +585,14 @@ export function renderProposal(p, opts = {}) {
   // R1-01A AJ-03/T5: sessions whose outcome Garmin did not settle (the
   // server's one classification) - never counted missing, never offered.
   const unknownN = Number(p.unknown || 0);
+  // R1-01A R4-FA F1: an apply is offered only for sessions the projection
+  // offers - and never beside a session with an unknown outcome, whatever
+  // the status (an upload whose answer was lost leaves a proposal `open`).
+  // A change that only takes sessions off has no session to count: it is
+  // offered while it is open.
+  const offerable = unknownN === 0
+    && (pending > 0 || retryOff > 0 || (!counted && p.status !== "applied")
+        || (p.change === true && !Number(p.days) && p.status === "open"));
   const cutLine = cutList.length
     ? `<div class="note proposal-warn proposal-interrupted-undo">! ${esc(p.interrupted_undo_text
         || `An undo of this change did not finish: it took ${cutList.map(x =>
@@ -633,18 +645,24 @@ export function renderProposal(p, opts = {}) {
     : blocked
     ? `<span class="pill pill-warn">Not made as approved - file a new change</span>${
         p.status === "applied" || tookOff ? undo : ""}`
-    : applied && (unsure.length || unknownN)
+    : unknownN > 0 || (applied && unsure.length)
     // R1-01A AI-03: no green "On Garmin" while Garmin did not confirm where a
     // session is (a scheduling, a cancellation or a put-back with an open
     // outcome) - the line above names the day.
+    // R1-01A R4-FA F1: and no apply - for an `open` proposal too (an upload
+    // whose answer was lost leaves it open).
     ? `<span class="pill pill-warn">Unclear on Garmin${unsure.length
         ? ` · check ${esc(unsure.join(", "))}` : ""}</span>
-       ${undo}`
+       ${p.status === "applied" || tookOff ? undo : ""}`
     : applied
     ? `<span class="pill pill-ok">${change ? "Changed on Garmin" : `On Garmin${ids.length > 1
         ? ` · ${ids.length} workouts` : ids.length ? ` · workout ${esc(ids[0])}` : ""}${
         p.day ? ` · ${esc(p.day)}` : ""}`}</span>
        ${undo}`
+    : !offerable
+    // R1-01A R4-FA F1: nothing the projection offers (a day that has
+    // passed, say) - no apply.
+    ? `<span class="pill">Nothing left to put on Garmin</span>${tookOff ? undo : ""}`
     : `<button type="button" class="btn btn-primary" data-apply="${esc(p.id)}"
                data-arm-label="Sure? ${partial ? `${esc(pending)} more go` : change
                  ? "Your Garmin calendar changes" : week ? "The whole week goes" : "It goes"}${
@@ -657,7 +675,7 @@ export function renderProposal(p, opts = {}) {
              opts.applyHint ? esc(opts.applyHint) : "needs a Garmin login"}</span>`}`;
   // The safety net, next to the button that writes: what changes, and that
   // it can be taken back. Said only while there is something left to write.
-  const net = applied || blocked ? "" : p.can_undo === false
+  const net = applied || blocked || !offerable ? "" : p.can_undo === false
     ? `<div class="note proposal-net">Only what is listed above goes to Garmin. This app cannot
        take it off again on your Garmin connection; you can remove it in Garmin Connect.</div>`
     : change

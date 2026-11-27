@@ -833,11 +833,19 @@ test("renderProposal: an unknown outcome is never offered or counted (T5/T4)", a
   assert.doesNotMatch(upload, /data-apply=|Put the remaining|pill-ok|On Garmin ·/);
   assert.match(upload, /pill pill-warn">Unclear on Garmin</);
   assert.match(upload, /Not complete: 1 session\(s\) have no settled answer from Garmin/);
-  // A week: 1 placed, 1 unknown, 1 pending - "1 of 3 on Garmin", 1 offered.
+  // A week: 1 placed, 1 unknown, 1 pending - "1 of 3 on Garmin".
+  // R1-01A R4-FA F1 (changed expectation): the pending one is NOT offered
+  // beside the unknown one (was "Put the remaining 1 on watch").
   const week = renderProposal({ ...base, days: 3, pending: 1, placed: 1, unknown: 1,
     workouts: [900001, 900002] }, {}).split(/\s+/).join(" ");
   assert.match(week, /1 of 3 on Garmin/);
-  assert.match(week, /Put the remaining 1 on watch/);
+  assert.doesNotMatch(week, /data-apply=|Put the remaining/);
+  assert.doesNotMatch(week, /proposal-net/, "no 'only what is listed goes' beside no apply");
+  assert.match(week, /pill pill-warn">Unclear on Garmin</);
+  // Control: without the unknown one the pending one is offered.
+  const rest = renderProposal({ ...base, days: 3, pending: 1, placed: 1, unknown: 0,
+    item_states: [], workouts: [900001, 900002] }, {}).split(/\s+/).join(" ");
+  assert.match(rest, /Put the remaining 1 on watch/);
 });
 
 test("renderProposal: an unfinished undo is named and nothing is offered (R4-T3-notice, AJ-01)", async () => {
@@ -858,8 +866,45 @@ test("renderProposal: an unfinished undo is named and nothing is offered (R4-T3-
   assert.doesNotMatch(html, /data-apply=|data-undo=|Put the remaining|pill-ok|On Garmin ·/);
   assert.doesNotMatch(html, /apply (this proposal |it )?again|still to add/i);
   // Control: the same proposal without the notice offers the remaining one.
-  const plain = renderProposal({ ...win, interrupted_undo: [], interrupted_undo_text: "" }, {})
+  // R1-01A R4-FA F1: with the server's `offered_pending` for it (1) - the
+  // card reads that count, not `pending`.
+  const plain = renderProposal({ ...win, offered_pending: 1, interrupted_undo: [],
+    interrupted_undo_text: "" }, {})
     .split(/\s+/).join(" ");
   assert.match(plain, /Put the remaining 1 on watch/);
   assert.doesNotMatch(plain, /did not finish/);
+});
+
+// R1-01A R4-FA F1: the REAL `open` view of an upload whose answer was lost -
+// a ReadTimeout after Garmin created it, or a SIGKILL inside the upload
+// (`tests/test_r4_fa.py`): status "open", nothing pending or offered, one
+// unknown. Before R4-FA the card decided by `status` and offered "Put on
+// Garmin" next to "may still hold a session".
+test("renderProposal: an open proposal with an unknown upload offers no apply (R4-FA F1)", async () => {
+  const { renderProposal } = await import("../src/runspector/web/static/cards.js");
+  const flat = s => s.split(/\s+/).join(" ");
+  const view = { id: "p-20261127-090000-ab12", day: "2026-06-12", days: 1, status: "open",
+    preview: "…", workouts: [], pending: 0, offered_pending: 0, placed: 0, unknown: 1,
+    item_states: ["unknown remote outcome"], uncertain_days: ["2026-06-12"], refused: 0,
+    can_undo: false, warnings: [], interrupted_undo: [], interrupted_undo_text: "" };
+  const html = flat(renderProposal(view, {}));
+  assert.doesNotMatch(html, /data-apply=|Put on Garmin|Put the remaining|pill-ok/);
+  assert.match(html, /pill pill-warn">Unclear on Garmin · check 2026-06-12</);
+  assert.match(html, /Not complete: 2026-06-12 may still hold a session/);
+  assert.doesNotMatch(html, /proposal-net/, "no 'only what is listed goes' beside nothing to press");
+  // Control: the same open view with its session offered.
+  const fine = flat(renderProposal({ ...view, pending: 1, offered_pending: 1, unknown: 0,
+    item_states: ["safe to continue"], uncertain_days: [] }, {}));
+  assert.match(fine, /data-apply="p-20261127-090000-ab12"/);
+  assert.match(fine, /Put on Garmin/);
+  assert.match(fine, /proposal-net/);
+  // Nothing offered and nothing unknown (its day has passed): no apply either.
+  const none = flat(renderProposal({ ...view, unknown: 0, item_states: ["confirmed refused"],
+    uncertain_days: [] }, {}));
+  assert.doesNotMatch(none, /data-apply=/);
+  assert.match(none, /Nothing left to put on Garmin/);
+  // A change that only takes a session off counts no session: offered while open.
+  const removing = flat(renderProposal({ ...view, change: true, days: 0, unknown: 0,
+    item_states: [], uncertain_days: [], can_undo: true }, {}));
+  assert.match(removing, /data-apply="p-20261127-090000-ab12"[^>]*>[^<]*Take it off the watch/);
 });

@@ -215,6 +215,14 @@ def _fingerprint(store, today):
 def _row(store):
     with store._conn() as c: return c.execute('SELECT * FROM writer_state WHERE id=1').fetchone()
 
+def _external_uncertain(c):
+    """Read-only: an external effect whose outcome is open - a claim that may
+    have been sent (`sending`, `unknown`, `in_flight`) or an `unknown` writer
+    event. The one gate of `initialize` and `accept_policy` (R4-FA F6)."""
+    uncertain=c.execute("SELECT 1 FROM proposal_items WHERE state IN ('sending','unknown','in_flight') LIMIT 1").fetchone()
+    uncertain=uncertain or c.execute("SELECT 1 FROM writer_events WHERE outcome='unknown' LIMIT 1").fetchone()
+    return bool(uncertain)
+
 def initialize(store, *, principal, accepted_policy):
     if principal != 'owner' or accepted_policy != policy_digest():
         raise Denied('owner and exact current policy acceptance required')
@@ -222,6 +230,12 @@ def initialize(store, *, principal, accepted_policy):
         anchor = _anchor(store.path)
         if _row(store) or anchor.exists():
             raise Denied('existing or restored installation requires reconciliation, not initialization')
+        # R1-01A R4-FA F6: a historical database (the imported upstream app
+        # wrote these claims) is gated as `accept_policy` is - the SAME
+        # queries, the same refusal; `writer init` bypasses nothing.
+        with store._conn() as c:
+            uncertain=_external_uncertain(c)
+        if uncertain:raise Denied('external outcome uncertain; reconciliation required before upgrade')
         instance=secrets.token_hex(16)
         state={'instance':instance,'epoch':1,'highwater':0,'recovery':False,
                'policy':accepted_policy,'policy_sequence':1}
@@ -303,8 +317,7 @@ def accept_policy(store,*,principal,expected_policy,expected_sequence,accepted_p
         with store._conn() as c:
             retired=c.execute('SELECT 1 FROM writer_policy_history WHERE accepted_policy=? OR previous_policy=?',
                               (accepted_policy,accepted_policy)).fetchone()
-            uncertain=c.execute("SELECT 1 FROM proposal_items WHERE state IN ('sending','unknown','in_flight') LIMIT 1").fetchone()
-            uncertain=uncertain or c.execute("SELECT 1 FROM writer_events WHERE outcome='unknown' LIMIT 1").fetchone()
+            uncertain=_external_uncertain(c)
         if retired:raise Denied('retired policy downgrade rejected')
         if uncertain:raise Denied('external outcome uncertain; reconciliation required before upgrade')
         sequence=row['policy_sequence']+1

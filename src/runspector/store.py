@@ -1159,13 +1159,17 @@ class Store:
                 "AND state IN ('sending', 'unknown') ORDER BY item_index",
                 (str(proposal_id),))]
 
-    def unresolved_claims(self) -> list[dict]:
+    def unresolved_claims(self, *, sending: bool = False) -> list[dict]:
         """Sessions whose upload never gave an answer - for `runspector doctor`.
-        Each one is a question only the athlete's Garmin library can settle."""
+        Each one is a question only the athlete's Garmin library can settle.
+        `sending=True` (R1-01A R4-FA F1, doctor): also a claim still
+        `sending` - the request may have gone out (a killed process)."""
+        states = ("unknown", "sending") if sending else ("unknown",)
         with self._conn() as conn:
             return conn.execute(
                 "SELECT proposal_id, item_index, claimed_at FROM proposal_items "
-                "WHERE state = 'unknown' ORDER BY claimed_at").fetchall()
+                f"WHERE state IN ({','.join('?' * len(states))}) ORDER BY claimed_at",
+                states).fetchall()
 
     def daily_load(self, start: date, end: date) -> dict[date, float]:
         """Garmin's training load per local day, ALL sports - the input of the

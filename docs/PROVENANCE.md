@@ -251,6 +251,13 @@ sealed before them cannot execute.
   tests in `tests/test_r4_aj_final_audit.py`, `tests/test_r4_aj_sigkill.py`,
   `tests/test_r4_aj01_unresolved.py`; register, WRITER_CONTRACTS,
   inventory.
+- The commit after `daccbf7`: R4-FA (Owner-approved bounded correction of
+  the final audit of daccbf7: F1, F2, F3, F6, F9; AJ-01 stays UNRESOLVED):
+  `plan.py` (`offered_pending_of`, `_left_alone`, `_reconcile`,
+  `item_state`), `write_guard.py` (`_external_uncertain`, `initialize`),
+  `cli.py` `doctor`, `store.py` `unresolved_claims`,
+  `web/static/cards.js`, `web-tests/cards.test.mjs`; new
+  `tests/test_r4_fa.py`; register, WRITER_CONTRACTS, inventory.
 Every commit above that changes `src/` changes the policy digest; approvals
 sealed before them cannot execute.
 

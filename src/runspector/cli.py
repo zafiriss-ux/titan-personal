@@ -259,10 +259,18 @@ def cmd_doctor(args) -> int:
 
     try:
         store_for_plan = Store()
-        unresolved = store_for_plan.unresolved_claims()
-        open_n = len(plan.open_proposals(store_for_plan))
+        # R1-01A R4-FA F1: a claim still `sending` is as unresolved as an
+        # `unknown` one - the request may have reached Garmin (a process
+        # killed mid-upload leaves exactly that; only an apply reaps it).
+        unresolved = store_for_plan.unresolved_claims(sending=True)
         read_all = [p for p in (plan.read(f.stem, store_for_plan)
                                 for f in paths.proposals_dir().glob("p-*.json")) if p]
+        # R1-01A R4-FA F1: from the per-item projection, not from `status`: a
+        # proposal with a session of unknown outcome is unresolved - never
+        # "waiting for a yes", never "apply again".
+        unsettled = [p for p in read_all if p.get("status") != "undone" and plan.unknown_of(p)]
+        open_n = len([p for p in plan.open_proposals(store_for_plan)
+                      if p["id"] not in {u["id"] for u in unsettled}])
         # R1-01A R4-T3-notice: a session an unfinished undo took off is not
         # "missing" - never "apply them again" for it (AJ-01, UNRESOLVED).
         half = [p for p in read_all
@@ -300,6 +308,15 @@ def cmd_doctor(args) -> int:
                   plan.interrupted_undo_words(p) + " Nothing here repairs it: this is the "
                   "open finding R1-01A AJ-01 (Owner decision); settle it through the "
                   "reconciliation path, not by applying or undoing again.", fatal=False)
+        for p in unsettled[:3]:
+            days = ", ".join(str(d) for d in (p.get("uncertain_days") or [])[:3])
+            check(f"proposal {p['id']}: unresolved - an outcome Garmin did not settle",
+                  False,
+                  "Garmin may have done it" + (f" - look at {days} in Garmin Connect" if days
+                                               else " - look in Garmin Connect")
+                  + ". It is not waiting for a yes and not applied in part: nothing of it is "
+                  "sent again, and do not apply it again or file it again until it is "
+                  "settled.", fatal=False)
         check(f"proposals: {open_n} waiting for a yes, {len(half)} applied only in part",
               not half,
               "apply them again to add what is missing - a step whose outcome Garmin did not "

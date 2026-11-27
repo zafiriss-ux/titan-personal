@@ -751,17 +751,23 @@ def _reconcile(store: Store, p: dict) -> dict:
             else:
                 it.pop("placed_unrecorded", None)
         _derive_item_evidence(store, p)
-    if p.get("undone_at"):
-        # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
-        # or entries say afterwards makes the proposal executable again.
-        p["status"] = "undone"
-        p.pop("uncertain_days", None)
-        p.pop("interrupted_undo", None)
-        return p
     # R1-01A review C/J: the days that may still hold a session of this
     # proposal unseen, for every surface that reads it (card, strip, route) -
     # recomputed on each reconciled read, never trusted from the file.
     days = _uncertain_days(store, p["id"], p) if p.get("id") else []
+    if p.get("undone_at") and not days:
+        # R1-01A D4: a confirmed, complete undo is terminal. Nothing the claims
+        # or entries say afterwards makes the proposal executable again.
+        # R1-01A R4-FA F3: accepted as terminal only while no unknown remains
+        # for the proposal (an upload, a scheduling, a cancellation or a
+        # put-back with an open outcome). A stored `undone` written on
+        # cancellation evidence alone (an earlier build) with one open is
+        # read as NOT terminal below - still closed to every write
+        # (`undone_at`), its uncertain days and unknown sessions kept.
+        p["status"] = "undone"
+        p.pop("uncertain_days", None)
+        p.pop("interrupted_undo", None)
+        return p
     if days:
         p["uncertain_days"] = days
     else:
@@ -800,6 +806,10 @@ def _reconcile(store: Store, p: dict) -> dict:
         # "applied" = this proposal has touched Garmin, which is what decides
         # whether a second apply may upload. Whether every session also got a
         # day is `pending_of`, and the card reads both.
+        p["status"] = "applied"
+    if p.get("undone_at") and p.get("status") == "undone":
+        # R1-01A R4-FA F3: a stored `undone` with an open outcome is not
+        # terminal - it touched Garmin; `undone_at` keeps it closed.
         p["status"] = "applied"
     return p
 
@@ -3106,7 +3116,13 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     # record, ledger); the loop only acts on it. A remote change after this
     # point is caught per call by the write guard (`owner_target`, the
     # conditional cancellation) and reported as a partial outcome.
-    alone = {id(it): _left_alone(store, it, ours, anchor, proposal_id) for it in placed}
+    # R1-01A R4-FA F2: with the claim each session's upload holds, for the
+    # identity check `owner_target` makes per cancellation.
+    claims = store.proposal_items(proposal_id)
+    alone = {id(it): _left_alone(store, it, ours, anchor, proposal_id,
+                                 claims=[claims.get(i) for i, x in enumerate(p["items"])
+                                         if x.get("schedule_id") == int(it["schedule_id"])])
+             for it in placed}
     take = [it for it in placed if alone[id(it)] is None]
     # R1-01A T2 (Owner directive 2026-11-21 17:22Z): the whole undo is
     # refused before any write whenever a known blocker makes completing it
@@ -3236,11 +3252,19 @@ def undo(store: Store, client, proposal_id: str, *, today: date | None = None) -
     return out
 
 
-def _left_alone(store: Store, it: dict, ours: set, anchor: date, proposal_id: str) -> str | None:
+def _left_alone(store: Store, it: dict, ours: set, anchor: date, proposal_id: str, *,
+                claims=None) -> str | None:
     """Why the undo leaves placed session `it` where it is, or None when it
     is sent a cancellation. Decided for every session BEFORE the first write
     (R1-01A AJ-06/T2) from the mirror, the record and the ledger; the take-
-    off loop acts on that decision and never decides again. Read-only."""
+    off loop acts on that decision and never decides again. Read-only.
+
+    R1-01A R4-FA F2: with the LOCAL checks `write_guard.owner_target` makes
+    per cancellation - every upload claim of a session on this calendar
+    entry (`claims`, the workout ids they hold) names this workout, and the
+    ledger holds Garmin's confirmed receipt for exactly this (calendar id,
+    workout) (`write_guard.removable`) - so a blocker the app knows before
+    the first write refuses the whole undo instead of one cancellation."""
     sid, wid = int(it["schedule_id"]), it.get("workout_id")
     # A day that has passed is left as it was - it may have been run
     # (round 2: undo after the day took a past entry off).
@@ -3248,6 +3272,14 @@ def _left_alone(store: Store, it: dict, ours: set, anchor: date, proposal_id: st
         return f"{it['day']}: left alone - that day has passed"
     if wid not in ours:
         return f"{it['day']}: workout {wid} is not one this app uploaded - left alone"
+    if any(c != wid for c in (claims if claims is not None else [None])):
+        return (f"{it['day']}: proposal item identity conflicts with durable native claim (this "
+                f"app's claim for that session names another workout than {wid}) - left alone, it "
+                f"is not taken off")
+    if not _write_guard.removable(store, sid, wid):
+        return (f"{it['day']}: no durable schedule association receipt (no confirmed record that "
+                f"Garmin put workout {wid} there, calendar entry {sid}) - left alone, it is not "
+                f"taken off")
     now_is = _scheduled_workout_id(store, sid, today=anchor)
     if now_is is not None and now_is != wid:
         return (f"{it['day']}: schedule {sid} no longer holds workout {wid} - "
@@ -3859,12 +3891,17 @@ def item_state(p: dict, idx: int, today: date | None = None) -> str:
     - `ITEM_CONTINUE`: an apply may add it."""
     it = p["items"][idx]
     anchor = (today or paths.today()).isoformat()
-    if p.get("undone_at") or p.get("status") == "undone" or it.get("taken_off_by"):
+    if p.get("status") == "undone" or it.get("taken_off_by"):
         return ITEM_COMPLETE
     if _is_placed(it) or it.get("placed_unrecorded"):
         return ITEM_PLACED
     if it.get("upload_unknown") or it.get("schedule_unknown") or _held_by_unclear_restore(p, idx):
         return ITEM_UNKNOWN
+    if p.get("undone_at"):
+        # R1-01A R4-FA F3: closed (`undone_at`) but not terminal - an open
+        # outcome remains (`_reconcile`). Its placed and unknown sessions are
+        # said as such; nothing else of it is left to do or offered.
+        return ITEM_COMPLETE
     if _refused(it, p.get("id"), p.get("stuck_by") or ()) or str(it.get("day") or anchor) < anchor:
         return ITEM_REFUSED
     return ITEM_CONTINUE
@@ -3905,7 +3942,15 @@ def pending_of(p: dict, today: date | None = None) -> int:
 def offered_pending_of(p: dict, today: date | None = None) -> int:
     """R1-01A R4-T3-notice: what the card and `doctor` may offer to add -
     `pending_of` without the sessions an unfinished undo of this proposal
-    took off (`interrupted_undo`). Display only: `apply` is unchanged."""
+    took off (`interrupted_undo`). Display only: `apply` is unchanged.
+
+    R1-01A R4-FA F1: derived from the per-item projection (`item_state`),
+    never from `status` - and nothing at all while a session of the
+    proposal has an unknown outcome (`ITEM_UNKNOWN`): no surface offers an
+    apply beside one. Such a proposal is unresolved, not waiting for a yes
+    (`doctor`)."""
+    if unknown_of(p, today):
+        return 0
     cut = {int(x["index"]) for x in (p.get("interrupted_undo") or [])
            if isinstance(x, dict) and isinstance(x.get("index"), int)}
     return sum(1 for i, st in enumerate(item_states(p, today))

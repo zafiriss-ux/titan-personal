@@ -826,6 +826,39 @@ so every reader goes through it: `open_proposals`, `changes_on_calendar`,
   - An upload with an unknown outcome (T4): never uploaded again; the
     session is "unknown remote outcome" on every surface.
 
+## Final audit of daccbf7: R4-FA (F1, F2, F3, F6, F9; Owner-approved)
+
+AJ-01 / T3 stays UNRESOLVED. No new persisted state; `apply` and `undo`
+unchanged beyond these checks.
+
+- **F1: offerable from the per-item projection, never from `status`.**
+  `plan.offered_pending_of` is 0 while any session is `ITEM_UNKNOWN`. The
+  card offers an apply only for `offered_pending` > 0 with `unknown` 0 -
+  also for an `open` proposal (an upload whose answer was lost leaves it
+  open). `doctor` lists such a proposal as unresolved, never "waiting for a
+  yes" or "applied only in part", and counts a `sending` upload claim as an
+  upload without an answer (`unresolved_claims(sending=True)`).
+- **F2: the whole-undo preflight makes `owner_target`'s local checks.**
+  `_left_alone`, for every placed session before the first write: the
+  upload claims of the calendar entry name its workout, and
+  `write_guard.removable` holds (confirmed receipt for the pair). A failure
+  refuses the whole undo: zero cancellations. `owner_target` still
+  revalidates per call.
+- **F3: a stored `undone` is terminal only without an open outcome.**
+  `_reconcile` accepts `undone_at` as terminal only while `_uncertain_days`
+  is empty; otherwise the record reads `applied`, keeps its uncertain days
+  and its unknown sessions, and stays closed to every write (`_validate`
+  refuses on `undone_at`).
+- **F6: one uncertainty gate.** `initialize` and `accept_policy` share
+  `_external_uncertain` (a `sending`/`unknown`/`in_flight` claim, an
+  `unknown` writer event) and refuse with the same `Denied`; `writer init`
+  on a historical database with such a claim is refused before anything is
+  written.
+- **F9:** each of these clauses, and each auditor mutant that survived
+  daccbf7 (M03, M05, M24, M16, M17, M22b), has a direct test
+  (`tests/test_r4_fa.py`).
+- Backlog, open: F4, F5, F7, F8, O1, O2, O3 (`tests/TITAN_BEHAVIOUR_CHANGES.md`, R4-FA).
+
 ## Known limitations found by the R4 review (pre-existing, not changed)
 
 - **AH-06 (P3, documented, not changed).** (a) RV4-09, below. (b) Every

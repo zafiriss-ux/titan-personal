@@ -1262,3 +1262,79 @@ round files, both reproductions, `test_cancellation_contract`,
   it), `N-doctor-schedule-advice` (its workout listed as "schedule it in
   Garmin Connect"); card: the notice line and pill dropped, and the card
   offering `pending` - 8 Python + 2 JavaScript mutants, all KILLED.
+
+## R4-FA: bounded correction of the final audit of daccbf7 (Owner-approved, 2026-11-27)
+
+Findings: `final-audit-daccbf7/PHASE1.md`, `PHASE2.md`. In scope, exactly:
+F1, F2, F3, F6 and F9. AJ-01 / T3 stays **UNRESOLVED** (Owner: Option A).
+No new table, column, row kind, file field or persisted state; no change
+to the semantics of `apply` or `undo` beyond the checks below; the
+reproductions are byte-identical and pass.
+
+| Id | Severity (audit) | Disposition | Change | Tests |
+|---|---|---|---|---|
+| F1 | P1, reachable | FIXED | What is offered comes from the per-item projection (`item_state`), never from `status`. `plan.offered_pending_of` is 0 while any session of the proposal is `ITEM_UNKNOWN` (`apply` unchanged; `pending_of` unchanged). The card (`cards.js`) offers an apply only while `offered_pending` > 0 and `unknown` is 0, for an `open` proposal too ("Unclear on Garmin" pill; a removal-only change stays offered while open; a view with no counts renders as before); with nothing offerable and nothing unknown it shows "Nothing left to put on Garmin"; the "only what is listed goes" note only beside a live apply. `doctor`: a proposal with an unknown session is listed as "unresolved - an outcome Garmin did not settle", not counted "waiting for a yes" nor "applied only in part"; `Store.unresolved_claims(sending=True)` lists a `sending` claim as an upload without an answer (the default, used by `recovery_status`, unchanged). The API view carries the same `offered_pending`; the apply answer was already never `ok` with an unknown. | `test_r4_fa::test_fa_f1_an_open_proposal_whose_upload_answer_was_lost_offers_no_apply` (ReadTimeout, the real `open` view, doctor, the API click uploads nothing), `::test_fa_f1_sigkill_inside_the_upload_offers_no_apply_and_doctor_names_it` (real SIGKILL, fresh process, `sending` claim), `::test_fa_f1_a_pending_session_is_not_offered_beside_an_unknown_one`, `::test_fa_f1_control_...`; web `renderProposal: an open proposal with an unknown upload offers no apply (R4-FA F1)` |
+| F2 | P1, latent | FIXED | `plan._left_alone` (the whole-undo preflight) makes `write_guard.owner_target`'s local checks for every placed session before the first write: every upload claim of a session on that calendar entry names the workout ("proposal item identity conflicts with durable native claim"), and `write_guard.removable(sid, wid)` holds (ownership + Garmin's confirmed receipt for exactly that pair; "no durable schedule association receipt"). A failure is a known blocker: the whole undo is refused, zero cancellations. `owner_target` unchanged (still per call). | `test_r4_fa::test_fa_f2_a_locally_known_blocker_refuses_the_whole_undo[receipt_missing,claim_identity]`, `::test_fa_f2_control_without_a_blocker_both_sessions_come_off`; `safety/harness/test_p0::test_p03_mutable_proposal_ids_cannot_override_native_claim` unchanged (its "durable native claim" text now comes from the preflight) |
+| F3 | P1 → P2 (Phase 2), latent | FIXED | `plan._reconcile` accepts a stored `undone_at` as terminal only while `_uncertain_days` is empty (no unknown upload, scheduling, cancellation or put-back of the proposal). Otherwise it reads the proposal as NOT terminal: status `applied`, `uncertain_days` kept; `item_state` gives such a closed record's placed and unknown sessions as such and every other session `ITEM_COMPLETE` (nothing offered, `pending_of` 0). Still closed to every write: `write_guard._validate` refuses on `undone_at` (unchanged) - no approval is issued, apply and undo write nothing. | `test_r4_fa::test_fa_f3_a_legacy_undone_record_with_an_unknown_scheduling_is_not_terminal`, `::test_fa_f3_control_a_legacy_undone_record_with_nothing_open_stays_terminal` |
+| F6 | P1 → P2 (Phase 2), reachable | FIXED | `write_guard.initialize` runs the same uncertainty queries as `accept_policy` (one helper, `_external_uncertain`: a `sending`/`unknown`/`in_flight` claim, an `unknown` writer event) and refuses with the same `Denied('external outcome uncertain; reconciliation required before upgrade')`, before the anchor or the writer state is written. | `test_r4_fa::test_fa_f6_initialize_on_a_historical_db_is_refused_like_accept_policy[claim_sending,claim_unknown,claim_in_flight,event_unknown]`, `::test_fa_f6_control_initialize_on_a_clean_db_succeeds` |
+| F9 | P2 | FIXED (tests) | One direct test per surviving auditor mutant. M22b: the check reads the object `garmin.login()` builds (network stubbed), as `plan.undo` decides on `type(client)`. | M03 `test_fa_f9_m03_an_apply_approval_never_runs_an_undo`; M05/M24 `test_fa_f9_m05_m24_an_open_cancellation_of_the_second_session_refuses_the_whole_undo[foreign_apply_hint,own_earlier]`; M16/M17 `test_fa_f9_m16_m17_accept_policy_refuses_on_one_open_outcome_alone[event_unknown,claim_in_flight,clean]`; M22b `test_fa_f9_m22b_the_client_login_builds_has_no_capability_that_reaches_aj01` (+ its control `..._the_check_fires_for_a_capable_client_from_login`) |
+
+### Changed expectations (marked `R1-01A R4-FA` at the change)
+
+| Test | Was | Now | Why |
+|---|---|---|---|
+| web `renderProposal: an unknown outcome is never offered or counted (T5/T4)` (the week: 1 placed, 1 unknown, 1 pending) | "Put the remaining 1 on watch" | no apply; "Unclear on Garmin" pill; "1 of 3 on Garmin" kept; new control without the unknown one still offers "Put the remaining 1 on watch" | F1: never an apply beside an unknown outcome |
+| web `renderProposal: an unfinished undo is named and nothing is offered (R4-T3-notice, AJ-01)` (control fixture) | control view `offered_pending: 0` offered "Put the remaining 1" from `pending` | control view carries the server's `offered_pending: 1`; same assertion | F1: the card reads `offered_pending`, never `pending`; the old fixture was inconsistent with what the server sends |
+
+No Python test expectation changed. Every safety assertion is kept.
+
+### Residual (said, not changed - outside the five items)
+
+- A closed but not terminal record (F3) is `applied` on the card with its
+  "Unclear on Garmin" pill; the card's undo button follows the adapter's
+  `can_undo` as for every applied proposal, and an undo of it is refused
+  ("proposal was undone and is closed") with nothing written. Same family
+  as F5 (`can_undo` vs. what the card offers).
+- An `unknown` upload event whose failure is a `Denied` still names "a day
+  of this proposal" in `uncertain_days` (unchanged). F1 is decided on the
+  per-item projection, so such a session (`ITEM_CONTINUE`) stays offered.
+
+### Backlog (NOT in scope of R4-FA; open)
+
+| Id | Severity (audit) | What |
+|---|---|---|
+| F4 | P2, latent | T3 change window: `taken_off_list` / "Removed from the calendar" for a session the interrupted undo had already put back; the notice says nothing of the put-back. |
+| F5 | P2, latent | The R4-T3-notice also covers a partial undo (a refused second cancellation): no apply, no undo on the card though a later undo completes it; the API says `can_undo: true`. |
+| F7 | P2 | `tests/safety/harness` children (and the MCP `initialize` subprocess in `test_tools`) set no `PYTHONPATH`: they may import another checkout. |
+| F8 | P3 | `test_r4_aj_sigkill` narrowed `"undone" not in describe` to `"undone and closed" not in describe` (the original still holds). |
+| O1 | P3, reachable | After a crash a fresh apply warns "another apply of this proposal is already handling it" - false. |
+| O2 | P3, latent | The AJ-01 re-apply window is documented as the terminal save only; any undo crash after a confirmed cancellation leaves the session re-appliable (R4-03 `reproduce_replay_race`). |
+| O3 | info, latent | Remote move with a stale mirror: the second cancellation is refused after the first (documented T2 residual). |
+
+### Mutation (scratch copies; never in the repository)
+
+Each mutant applied to a copy of the tree, then `tests/test_r4_fa.py`
+(24 tests; unmutated: 24 passed). All KILLED; the failing tests are the
+direct ones:
+
+- Auditor (F9): M03 by `test_fa_f9_m03_...`; M05 by
+  `test_fa_f9_m05_m24_...[foreign_apply_hint]`; M24 by `[own_earlier]`;
+  M16 (unknown events ignored, in the shared helper) by
+  `test_fa_f9_m16_m17_...[event_unknown]` and `test_fa_f6_...[event_unknown]`;
+  M17 (`in_flight` ignored) by `[claim_in_flight]` of both; M22b by
+  `test_fa_f9_m22b_the_client_login_builds_...`.
+- F6: the gate off in `initialize` (4 tests), off in `accept_policy` (2).
+- F2: no identity check, no receipt check, claims not passed to the
+  preflight.
+- F3: `undone_at` always terminal; the status left `undone` (first
+  SURVIVED - killed by the then-added
+  `test_fa_f3_a_legacy_undone_record_with_only_an_unknown_upload_is_not_terminal`);
+  `item_state` complete first; closed items read `ITEM_CONTINUE`.
+- F1: `offered_pending_of` ignores unknown; doctor's unresolved list off;
+  doctor counts it "waiting for a yes"; doctor without `sending`; the store
+  ignores `sending`.
+- Card (copy of `cards.js` + `web-tests`, unmutated 162 pass): the old
+  `applied && unknown` branch; "Nothing left" off; `pending` instead of
+  `offered_pending`; `offerable` ignores unknown (first SURVIVED - killed by
+  the then-added "no proposal-net" assertion in the T5/T4 week case);
+  removal-only change not offered; the safety note shown with no apply.
